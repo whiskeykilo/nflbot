@@ -24,5 +24,13 @@ ENV BANKROLL=500 \
     WEEKDAY_RUN_TIME=09:00 \
     SUNDAY_RUN_TIME=12:00
 
+# Alternate spreads are on in the image: they price a Hard Rock spread when
+# Pinnacle's main line is different. Totals are left out of the main poll to
+# pay for the scan, so the worst case stays at 3 credits per poll.
+# Override with -e (for example -e EVENT_MARKETS= turns the scan off).
+ENV MARKETS=h2h,spreads \
+    EVENT_MARKETS=alternate_spreads \
+    EVENT_SCAN_MAX=1
+
 CMD ["python", "-m", "app.main"]
 

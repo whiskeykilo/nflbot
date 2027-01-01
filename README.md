@@ -25,6 +25,8 @@ Scan Hard Rock spreads, totals and moneylines against a sharp reference (Pinnacl
 
 By default the bot installs an optimized weekly NFL schedule (about 31 polls a week) focused on the highest‑signal windows. Each poll is one API call for both books and costs 1 credit per market: 3 credits with the default `MARKETS`, about 400 credits a month before banking. Set `MARKETS=h2h,spreads` to go back to 2 credits per poll.
 
+The Docker image sets `MARKETS=h2h,spreads`, `EVENT_MARKETS=alternate_spreads` and `EVENT_SCAN_MAX=1`: 2 credits per poll plus at most 1 for an alternate-spread scan. The worst case is the same 3 credits per poll.
+
 At startup the bot logs its estimate (`Estimated Odds API use: up to ~N credits/month`) and warns if it is over `MONTHLY_CREDITS`. It also logs the real cost of every call (`cost=… credits, remaining=…`) from the API response headers.
 
 - Sunday 1pm slate: Inactives 11:30–11:45 (4 polls), final 12:30–12:59 (6)
@@ -122,12 +124,12 @@ cron or compose setup. Logs print to stdout.
 - `ML_PROB_MARGIN`: Moneyline EV must exceed this probability margin times the decimal odds (default `0.01`: +300 needs 4%, +500 needs 6%).
 - `GRADE_RUN_TIME`: Time of the daily results check in `HH:MM` (default `10:00`).
 - `DB_PATH`: SQLite ledger path (default `/data/bets.sqlite`).
-- `MARKETS`: Featured markets per poll, 1 credit each (default `h2h,spreads,totals`).
+- `MARKETS`: Featured markets per poll, 1 credit each (default `h2h,spreads,totals`; the Docker image sets `h2h,spreads`).
 - `SPORTS`: The Odds API sport keys to scan (default `americanfootball_nfl`).
 - `DAILY_POLL_TIMES`: Poll times for every sport except the NFL, in `HH:MM` (default `12:00,18:15`).
 - `MONTHLY_CREDITS`: Credits in your Odds API plan, for the startup estimate (default `500`).
-- `EVENT_MARKETS`: Event markets to scan, 1 credit per market per game (default empty: off).
-- `EVENT_SCAN_MAX` / `EVENT_SCAN_HOURS` / `EVENT_SCAN_GAP_MIN`: Games per poll (default `2`), only games this many hours from kickoff (`6`), minutes between scans of one game (`180`).
+- `EVENT_MARKETS`: Event markets to scan, 1 credit per market per game (default empty: off; the Docker image sets `alternate_spreads`).
+- `EVENT_SCAN_MAX` / `EVENT_SCAN_HOURS` / `EVENT_SCAN_GAP_MIN`: Games per poll (default `2`; the Docker image sets `1`), only games this many hours from kickoff (`6`), minutes between scans of one game (`180`).
 - `EVENT_BOOKS`: Books for the consensus price (default: 8 US books; Hard Rock and Pinnacle are always added; keep the total at 10 or less).
 - `EVENT_MIN_BOOKS`: Books needed for a consensus price (default `3`).
 - `MIN_EDGE_EVENT`: EV threshold against a consensus price (default `0.05`).
@@ -161,7 +163,9 @@ Set `SPORTS` to a list of [The Odds API sport keys](https://the-odds-api.com/spo
 
 ## Event markets: alternate lines and player props
 
-Off by default. The main poll can only price a Hard Rock line if Pinnacle’s main line is the same. Event markets fill that gap, at a cost:
+Off by default in the code. The Docker image turns on alternate spreads (see its `ENV` defaults); set `-e EVENT_MARKETS=` to turn the scan off, and `-e MARKETS=h2h,spreads,totals` to put totals back in the main poll.
+
+The main poll can only price a Hard Rock line if Pinnacle’s main line is the same. Event markets fill that gap, at a cost:
 
 ```bash
 -e EVENT_MARKETS=alternate_spreads,alternate_totals          # Pinnacle alternate lines
