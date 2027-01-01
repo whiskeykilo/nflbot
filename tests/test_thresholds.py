@@ -52,3 +52,22 @@ def test_spread_probs_use_the_conservative_ladder_for_each_side():
     assert main._spread_probs(pr, -2.5)[0] == pytest.approx(0.53)
     assert main._spread_probs(pr, 2.5)[0] == pytest.approx(0.46)
     assert main._spread_probs({}, 2.5) is None
+
+
+def test_total_probs_and_monthly_credit_estimate(monkeypatch):
+    pr = {"over_ladder": {-44.5: 0.51}, "over_ladder_hi": {-44.5: 0.52}}
+    assert main._total_probs(pr, "over", 44.5)[0] == pytest.approx(0.51)
+    assert main._total_probs(pr, "under", 44.5)[0] == pytest.approx(0.48)
+
+    main.schedule.clear()
+    monkeypatch.setattr(main, "MARKETS", ("h2h", "spreads", "totals"))
+    monkeypatch.setattr(main, "EVENT_MARKETS", ())
+    main.schedule.every().sunday.at("12:00").do(lambda: None).tag("poll")   # 1 per week
+    main.schedule.every().day.at("18:15").do(lambda: None).tag("poll")      # 7 per week
+    main.schedule.every().day.at("10:00").do(lambda: None).tag("grade")     # not a poll
+    assert main.estimate_monthly_credits() == pytest.approx(8 * 3 * 30.4 / 7)
+    # Event scans add 1 credit per market per scanned game.
+    monkeypatch.setattr(main, "EVENT_MARKETS", ("alternate_spreads", "alternate_totals"))
+    monkeypatch.setattr(main, "EVENT_SCAN_MAX", 2)
+    assert main.estimate_monthly_credits() == pytest.approx(8 * 7 * 30.4 / 7)
+    main.schedule.clear()

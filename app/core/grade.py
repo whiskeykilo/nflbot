@@ -22,12 +22,18 @@ def grade_signal(sig: Dict, home_score: int, away_score: int) -> Tuple[str, floa
     """Return (result, pnl): result is 'W', 'L' or 'P'.
 
     A tied moneyline is a push. A spread is graded on margin plus the line.
+    A total is graded on the combined score against the line.
     """
-    margin = home_score - away_score
-    if sig.get("side") == "away":
-        margin = -margin
-    if sig.get("market") == "SPREAD":
-        margin += float(sig.get("line") or 0.0)
+    if sig.get("market") == "TOTAL":
+        margin = home_score + away_score - float(sig.get("line") or 0.0)
+        if sig.get("side") == "under":
+            margin = -margin
+    else:
+        margin = home_score - away_score
+        if sig.get("side") == "away":
+            margin = -margin
+        if sig.get("market") == "SPREAD":
+            margin += float(sig.get("line") or 0.0)
     stake = float(sig.get("stake") or 0.0)
     if margin > 0:
         return "W", round(stake * payout_multiple(int(sig["odds"])), 2)

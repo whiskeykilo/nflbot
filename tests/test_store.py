@@ -121,3 +121,22 @@ def test_close_result_and_summary(tmp_path):
     assert (total["signals"], total["graded"], total["wins"], total["losses"]) == (2, 2, 1, 1)
     assert total["pnl"] == pytest.approx(1.0) and total["staked"] == pytest.approx(20.0)
     assert total["beat_close"] == pytest.approx(1.0)
+
+
+def test_sports_and_event_markets(tmp_path):
+    store.DB_PATH = str(tmp_path / "sports.sqlite")
+    store.save_signal(_sig())                                            # no sport: NFL
+    store.save_signal(_sig(game_id="N1", pick="BOS ML", sport="basketball_nba"))
+    store.save_signal(_sig(game_id="N1", market="player_points", pick="J. Tatum Over 27.5 (points)",
+                           side="over", line=27.5, sport="basketball_nba"))
+
+    assert [s["game_id"] for s in store.open_signals("2099-01-01T00:00:00Z")] == ["G1"]
+    nba = store.open_signals("2099-01-01T00:00:00Z", "basketball_nba")
+    assert [s["market"] for s in nba] == ["ML"]  # props get no closing snapshot
+
+    pending = store.ungraded_signals("2099-01-01T00:00:00Z", "2100-01-01T00:00:00Z")
+    assert sorted((s["sport"], s["market"]) for s in pending) == [
+        ("americanfootball_nfl", "ML"), ("basketball_nba", "ML"),  # a score cannot grade a prop
+    ]
+    rows = {(r["sport"], r["market"]) for r in store.summary()}
+    assert ("basketball_nba", "player_points") in rows and ("", "ALL") in rows

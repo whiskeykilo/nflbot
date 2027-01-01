@@ -81,3 +81,23 @@ def test_reference_missing_without_pinnacle():
     events[0]["bookmakers"][0]["key"] = "hardrockbet"
     assert reference_probs_from_events(events, GAMES, now=NOW) == {}
     assert reference_probs_from_events([], GAMES, now=NOW) == {}
+
+
+def test_totals_reference_prices_over_and_under_conservatively():
+    from app.core.pricing import total_probs
+
+    events = _events()
+    events[0]["bookmakers"][0]["markets"].append({
+        "key": "totals",
+        "outcomes": [
+            {"name": "Over", "price": -120, "point": 44.5},
+            {"name": "Under", "price": 110, "point": 44.5},
+        ],
+    })
+    ref = reference_probs_from_events(events, GAMES, now=NOW)["G1"]
+    assert ref["prices"]["over"] == {44.5: -120} and ref["prices"]["under"] == {44.5: 110}
+    over = total_probs(ref, "over", 44.5)
+    under = total_probs(ref, "under", 44.5)
+    assert over[0] == pytest.approx(0.5339, abs=1e-4)   # favorite side: multiplicative
+    assert under[0] == pytest.approx(0.4650, abs=1e-4)  # other side: lower than 0.4661
+    assert total_probs(ref, "over", 45.5) is None       # Pinnacle has no price at this line

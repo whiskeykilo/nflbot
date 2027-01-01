@@ -1,15 +1,20 @@
 """The Odds API client: the only module that makes odds/scores HTTP calls.
 
 One odds request returns Hard Rock and Pinnacle together. The request cost is
-markets x regions, and a short ``bookmakers`` list counts as one region, so a
-poll costs 2 credits (spreads + h2h). The cost of each call is logged from the
-``x-requests-last`` response header.
+markets x regions, and a ``bookmakers`` list of up to 10 books counts as one
+region, so a poll costs 1 credit per market (3 for h2h + spreads + totals).
+The cost of each call is logged from the ``x-requests-last`` response header.
+
+Every function takes a sport key (for example ``basketball_nba``), so the same
+pipeline serves any sport with two-way markets.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
@@ -22,20 +27,36 @@ from app.core.errors import OddsApiQuotaError
 
 logger = logging.getLogger(__name__)
 
-_BASE = "https://api.the-odds-api.com/v4/sports/americanfootball_nfl"
-ODDS_URL = _BASE + "/odds"
-SCORES_URL = _BASE + "/scores"
+_BASE = "https://api.the-odds-api.com/v4/sports"
+NFL = "americanfootball_nfl"
+DEFAULT_MARKETS = ("h2h", "spreads", "totals")
 
 HR_KEYS = ("hardrockbet", "hardrock")
 REF_KEY = "pinnacle"
 
-ODDS_PARAMS = {
-    "regions": "us",
-    "markets": "spreads,h2h",
-    "bookmakers": ",".join(HR_KEYS + (REF_KEY,)),
-    "oddsFormat": "american",
-    "dateFormat": "iso",
+SPORT_LABELS = {
+    "americanfootball_nfl": "NFL",
+    "americanfootball_ncaaf": "NCAAF",
+    "basketball_nba": "NBA",
+    "basketball_ncaab": "NCAAB",
+    "basketball_wnba": "WNBA",
+    "baseball_mlb": "MLB",
+    "icehockey_nhl": "NHL",
 }
+
+
+def sport_label(sport: str) -> str:
+    return SPORT_LABELS.get(sport) or sport.split("_")[-1].upper()
+
+
+def _odds_params(markets, bookmakers) -> Dict[str, str]:
+    return {
+        "regions": "us",
+        "markets": ",".join(markets),
+        "bookmakers": ",".join(bookmakers),
+        "oddsFormat": "american",
+        "dateFormat": "iso",
+    }
 
 _QUOTA_WORDS = ("no_active_plan", "insufficient", "quota", "rate limit")
 
@@ -94,7 +115,7 @@ def _check_quota_or_raise(resp: requests.Response) -> None:
             raise OddsApiQuotaError("The Odds API quota/rate limit hit (HTTP 401)")
 
 
-def _get(url: str, params: Dict[str, str], what: str, timeout: Tuple[float, float]) -> list:
+def _get(url: str, params: Dict[str, str], what: str, timeout: Tuple[float, float]):
     params = dict(params)
     api_key = os.getenv("THEODDSAPI")
     if api_key:
@@ -121,21 +142,70 @@ def _get(url: str, params: Dict[str, str], what: str, timeout: Tuple[float, floa
     if cost is not None or remaining is not None:
         logger.info("The Odds API %s call: cost=%s credits, remaining=%s", what, cost or "?", remaining or "?")
     try:
-        data = resp.json()
+        return resp.json()
     except ValueError as exc:
         raise RuntimeError(f"Invalid JSON from The Odds API ({what})") from exc
+
+
+def fetch_odds_events(
+    sport: str = NFL,
+    markets=DEFAULT_MARKETS,
+    timeout: Tuple[float, float] = (3.0, 15.0),
+) -> List[Dict]:
+    """Fetch a sport's events with Hard Rock and Pinnacle prices for ``markets``."""
+    params = _odds_params(markets, HR_KEYS + (REF_KEY,))
+    data = _get(f"{_BASE}/{sport}/odds", params, f"{sport_label(sport)} odds", timeout)
     return data if isinstance(data, list) else []
 
 
-def fetch_odds_events(timeout: Tuple[float, float] = (3.0, 15.0)) -> List[Dict]:
-    """Fetch NFL events with Hard Rock and Pinnacle spreads + moneylines."""
-    return _get(ODDS_URL, ODDS_PARAMS, "odds", timeout)
+def fetch_event_odds(
+    sport: str,
+    event_id: str,
+    markets,
+    bookmakers,
+    timeout: Tuple[float, float] = (3.0, 15.0),
+) -> Dict:
+    """Fetch one event's odds for extra markets (alternate lines, player props).
+
+    Cost: 1 credit per market returned, when ``bookmakers`` has up to 10 books.
+    """
+    params = _odds_params(markets, bookmakers)
+    data = _get(f"{_BASE}/{sport}/events/{event_id}/odds", params, f"{sport_label(sport)} event odds", timeout)
+    return data if isinstance(data, dict) else {}
 
 
-def fetch_scores(days_from: int = 3, timeout: Tuple[float, float] = (3.0, 15.0)) -> List[Dict]:
-    """Fetch NFL scores, with games completed in the last ``days_from`` days (1-3)."""
+def fetch_scores(sport: str = NFL, days_from: int = 3, timeout: Tuple[float, float] = (3.0, 15.0)) -> List[Dict]:
+    """Fetch scores, with games completed in the last ``days_from`` days (1-3)."""
     days = max(1, min(3, int(days_from)))
-    return _get(SCORES_URL, {"daysFrom": str(days), "dateFormat": "iso"}, "scores", timeout)
+    params = {"daysFrom": str(days), "dateFormat": "iso"}
+    data = _get(f"{_BASE}/{sport}/scores", params, f"{sport_label(sport)} scores", timeout)
+    return data if isinstance(data, list) else []
+
+
+def _snapshot_path(sport: str, directory: str) -> str:
+    return os.path.join(directory, f"odds_{sport}.json")
+
+
+def save_snapshot(sport: str, events: List[Dict], directory: str) -> None:
+    """Keep the last odds response on disk, so the promo tool can price without a new call."""
+    try:
+        with open(_snapshot_path(sport, directory), "w", encoding="utf-8") as fh:
+            json.dump({"ts": time.time(), "events": events}, fh)
+    except OSError as exc:
+        logger.debug("Could not save odds snapshot: %s", exc)
+
+
+def load_snapshot(sport: str, directory: str, max_age_s: float) -> Optional[List[Dict]]:
+    """Return the saved events if the snapshot is younger than ``max_age_s``, else None."""
+    try:
+        with open(_snapshot_path(sport, directory), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if time.time() - float(data.get("ts") or 0) > max_age_s:
+        return None
+    events = data.get("events")
+    return events if isinstance(events, list) else None
 
 
 def find_bookmaker(event: Dict, keys: Tuple[str, ...]) -> Optional[Dict]:

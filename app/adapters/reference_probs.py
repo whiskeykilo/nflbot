@@ -1,6 +1,6 @@
 """Reference probabilities from a sharp source (Pinnacle via The Odds API).
 
-This module reads Pinnacle spread (ATS) and moneyline prices from the events
+This module reads Pinnacle spread (ATS), moneyline and total prices from the events
 that :mod:`app.adapters.odds_api` fetched, then removes the vig to obtain fair
 probabilities. Every probability is the conservative one: the lowest value for
 that side across the de-vig methods in :mod:`app.core.devig`.
@@ -39,11 +39,15 @@ def _fair_pair(price_a: int, price_b: int) -> tuple[float, float]:
 def _from_external(event: dict, now: datetime, max_quote_age_s: Optional[float]) -> dict | None:
     """Extract conservative fair probabilities for a single event.
 
-    Returns ``None`` if the event has no usable Pinnacle spread or moneyline.
+    Returns ``None`` if the event has no usable Pinnacle spread, moneyline or total.
 
     ``fav_ladder`` maps the favorite's spread (negative) to the lowest fair
     probability that the favorite covers. ``fav_ladder_hi`` holds the highest
     such probability: use it to price the underdog side (1 - value).
+
+    ``over_ladder`` / ``over_ladder_hi`` do the same for totals. They map the
+    negative total to the probability of the Over, so the spread mapping in
+    :mod:`app.core.spreads` prices totals too (Over = line -T, Under = +T).
     """
 
     bm = find_bookmaker(event, (BOOKMAKER,))
@@ -57,11 +61,15 @@ def _from_external(event: dict, now: datetime, max_quote_age_s: Optional[float])
     ladder_away: Dict[float, float] = {}
     prices_home: Dict[float, int] = {}
     prices_away: Dict[float, int] = {}
+    over_ladder: Dict[float, float] = {}
+    over_ladder_hi: Dict[float, float] = {}
+    prices_over: Dict[float, int] = {}
+    prices_under: Dict[float, int] = {}
     ml: Optional[dict] = None
 
     for m in bm.get("markets", []):
         key = m.get("key")
-        if key not in ("spreads", "h2h"):
+        if key not in ("spreads", "h2h", "totals"):
             continue
         if is_stale(m, bm, now, max_quote_age_s):
             logger.info(
@@ -70,6 +78,24 @@ def _from_external(event: dict, now: datetime, max_quote_age_s: Optional[float])
             )
             continue
         outs = {o.get("name"): o for o in m.get("outcomes", [])}
+        if key == "totals":
+            over, under = outs.get("Over"), outs.get("Under")
+            if not over or not under:
+                continue
+            price_over, price_under = _to_int(over.get("price")), _to_int(under.get("price"))
+            try:
+                point = float(over.get("point"))
+                same_line = point == float(under.get("point"))
+            except (TypeError, ValueError):
+                continue
+            if price_over is None or price_under is None or not same_line:
+                continue
+            p_over, p_under = _fair_pair(price_over, price_under)
+            over_ladder[-point] = p_over
+            over_ladder_hi[-point] = 1.0 - p_under
+            prices_over[point] = price_over
+            prices_under[point] = price_under
+            continue
         if home not in outs or away not in outs:
             continue
         price_home = _to_int(outs[home].get("price"))
@@ -97,13 +123,15 @@ def _from_external(event: dict, now: datetime, max_quote_age_s: Optional[float])
             fav_ladder[line_away] = p_a
             fav_ladder_hi[line_away] = 1.0 - p_h
 
-    if not ladder_home and ml is None:
+    if not ladder_home and ml is None and not over_ladder:
         return None
     result: dict = {
         "ladder": {"home": ladder_home, "away": ladder_away},
-        "prices": {"home": prices_home, "away": prices_away},
+        "prices": {"home": prices_home, "away": prices_away, "over": prices_over, "under": prices_under},
         "fav_ladder": fav_ladder,
         "fav_ladder_hi": fav_ladder_hi,
+        "over_ladder": over_ladder,
+        "over_ladder_hi": over_ladder_hi,
     }
     if ladder_home and ladder_away:
         ch = min(ladder_home, key=abs)

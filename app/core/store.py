@@ -17,9 +17,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS signals_unique
 """
 # Columns added after v0.1; applied to existing ledgers on open.
 EXTRA_COLUMNS = {
+    "sport": "TEXT",              # The Odds API sport key; NULL means NFL (older rows)
     "start_utc": "TEXT",          # kickoff, ISO8601 UTC
-    "side": "TEXT",               # 'home' or 'away'
-    "line": "REAL",               # spread for the pick; NULL for moneylines
+    "side": "TEXT",               # 'home', 'away', 'over' or 'under'
+    "line": "REAL",               # spread or total for the pick; NULL for moneylines
     "ref_odds": "INTEGER",        # Pinnacle price for the pick at alert time
     "close_ts": "INTEGER",        # time of the last pre-kickoff snapshot
     "close_p": "REAL",            # fair win probability at that snapshot
@@ -30,6 +31,12 @@ EXTRA_COLUMNS = {
     "pnl": "REAL",                # paper profit at the recommended stake
     "graded_ts": "INTEGER",
 }
+NFL = "americanfootball_nfl"
+# Markets that a final score can grade and the main poll can snapshot.
+# Player props and other event markets are stored but stay ungraded.
+GAME_MARKETS = ("ML", "SPREAD", "TOTAL")
+_GAME_MARKET_SQL = "market IN ('ML','SPREAD','TOTAL')"
+_SPORT_SQL = f"COALESCE(sport, '{NFL}')"
 # Report on the first alert per pick: a re-alert at a new price is not a second bet.
 _FIRST_ALERTS = "id IN (SELECT MIN(id) FROM signals GROUP BY game_id, market, pick)"
 
@@ -49,8 +56,8 @@ def save_signal(sig: dict) -> bool:
     with db() as c:
         cur = c.execute(
             """INSERT OR IGNORE INTO signals(ts,game_id,market,pick,odds,p_true,edge,kelly,stake,status,
-                                             start_utc,side,line,ref_odds)
-                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                             start_utc,side,line,ref_odds,sport)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 int(time.time()),
                 sig["game_id"],
@@ -66,16 +73,19 @@ def save_signal(sig: dict) -> bool:
                 sig.get("side"),
                 sig.get("line"),
                 sig.get("ref_odds"),
+                sig.get("sport"),
             ),
         )
         return bool(cur.rowcount)
 
 
-def open_signals(now_iso: str) -> List[Dict]:
-    """Signals for games that have not started (kickoff after ``now_iso``)."""
+def open_signals(now_iso: str, sport: str = NFL) -> List[Dict]:
+    """A sport's game-market signals for games that have not started."""
     with db() as c:
         rows = c.execute(
-            "SELECT * FROM signals WHERE side IS NOT NULL AND start_utc > ?", (now_iso,)
+            f"SELECT * FROM signals WHERE side IS NOT NULL AND {_GAME_MARKET_SQL}"
+            f" AND {_SPORT_SQL} = ? AND start_utc > ?",
+            (sport, now_iso),
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -96,14 +106,23 @@ def set_close(
 
 
 def ungraded_signals(after_iso: str, before_iso: str) -> List[Dict]:
-    """Ungraded signals with kickoff between the two ISO timestamps."""
+    """Ungraded game-market signals with kickoff between the two ISO timestamps.
+
+    Each row's ``sport`` is filled in (older rows without one are NFL).
+    """
     with db() as c:
         rows = c.execute(
-            "SELECT * FROM signals WHERE side IS NOT NULL AND result IS NULL"
+            f"SELECT *, {_SPORT_SQL} AS sport_key FROM signals"
+            f" WHERE side IS NOT NULL AND result IS NULL AND {_GAME_MARKET_SQL}"
             " AND start_utc > ? AND start_utc < ?",
             (after_iso, before_iso),
         ).fetchall()
-    return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["sport"] = d.pop("sport_key")
+        out.append(d)
+    return out
 
 
 def set_result(signal_id: int, result: str, pnl: float) -> None:
@@ -116,7 +135,7 @@ def set_result(signal_id: int, result: str, pnl: float) -> None:
 
 
 def summary() -> List[Dict]:
-    """KPI rows per market plus an ALL row, over the first alert per pick."""
+    """KPI rows per sport and market plus an ALL row, over the first alert per pick."""
     cols = """
         COUNT(*) AS signals,
         COUNT(clv) AS with_close,
@@ -132,7 +151,10 @@ def summary() -> List[Dict]:
     """
     with db() as c:
         rows = c.execute(
-            f"SELECT market, {cols} FROM signals WHERE {_FIRST_ALERTS} GROUP BY market ORDER BY market"
+            f"SELECT {_SPORT_SQL} AS sport, market, {cols} FROM signals WHERE {_FIRST_ALERTS}"
+            " GROUP BY 1, market ORDER BY 1, market"
         ).fetchall()
-        total = c.execute(f"SELECT 'ALL' AS market, {cols} FROM signals WHERE {_FIRST_ALERTS}").fetchone()
+        total = c.execute(
+            f"SELECT '' AS sport, 'ALL' AS market, {cols} FROM signals WHERE {_FIRST_ALERTS}"
+        ).fetchone()
     return [dict(r) for r in rows] + [dict(total)]

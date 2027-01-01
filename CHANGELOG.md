@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+- Totals: price Hard Rock Over/Under against Pinnacle (`MARKETS`, 3 credits per poll by default).
+- Whole-number lines: price a spread or total when Pinnacle quotes the same whole line.
+- More sports: `SPORTS` scans any sport with two-way markets; non-NFL sports poll daily at `DAILY_POLL_TIMES`.
+- Event markets (opt-in, `EVENT_MARKETS`): alternate lines and player props, priced by Pinnacle or by a consensus of books.
+- Promo pricer: `python -m app.promo` for profit boosts, odds boosts, bonus bets, no-sweat bets and parlay boosts.
+- Startup log estimates monthly credit use and warns if it is over `MONTHLY_CREDITS`.
+- The ledger stores the sport; the report groups by sport and market. One log line per game.
 - De‑vig: use the lowest fair probability across the multiplicative, power and Shin methods. This removes false underdog moneyline edges.
 - Moneyline EV threshold rises with long odds (`ML_PROB_MARGIN`).
 - Ignore stale Hard Rock and Pinnacle quotes (`MAX_QUOTE_AGE_MIN`).

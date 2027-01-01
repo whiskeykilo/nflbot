@@ -36,3 +36,11 @@ def test_spread_grading():
     assert grade_signal(_sig("SPREAD", "home", -110, line=-7.5), 24, 17)[0] == "L"
     assert grade_signal(_sig("SPREAD", "away", -110, line=7.5), 24, 17)[0] == "W"
     assert grade_signal(_sig("SPREAD", "away", -110, line=6.5), 24, 17)[0] == "L"
+
+
+def test_total_grading():
+    # Final 24-17: 41 points.
+    assert grade_signal(_sig("TOTAL", "over", -110, line=40.5), 24, 17)[0] == "W"
+    assert grade_signal(_sig("TOTAL", "under", -110, line=40.5), 24, 17)[0] == "L"
+    assert grade_signal(_sig("TOTAL", "over", -110, line=41.0), 24, 17)[0] == "P"
+    assert grade_signal(_sig("TOTAL", "under", -110, line=44.5), 24, 17)[0] == "W"

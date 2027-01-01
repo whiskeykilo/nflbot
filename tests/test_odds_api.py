@@ -49,7 +49,8 @@ def test_fetch_odds_events_makes_one_call_for_both_books():
     assert len(session.calls) == 1
     params = session.calls[0]["params"]
     assert params["apiKey"] == "testkey"
-    assert params["markets"] == "spreads,h2h"
+    assert session.calls[0]["url"].endswith("/sports/americanfootball_nfl/odds")
+    assert params["markets"] == "h2h,spreads,totals"
     books = params["bookmakers"].split(",")
     assert "hardrockbet" in books and "pinnacle" in books
 
