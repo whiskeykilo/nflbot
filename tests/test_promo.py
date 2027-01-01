@@ -32,7 +32,11 @@ def _run(argv):
     return "\n".join(cli.evaluate(cli.build_parser().parse_args(argv)))
 
 
-def test_cli_profit_boost_with_reference_prices():
+def test_cli_profit_boost_with_reference_prices(monkeypatch):
+    # Fixed sizing inputs: the test must not depend on the environment's BANKROLL.
+    monkeypatch.setattr(cli, "BANKROLL", 500.0)
+    monkeypatch.setattr(cli, "KELLY_FRAC", 0.5)
+    monkeypatch.setattr(cli, "MAX_UNIT", 0.02)
     out = _run(["boost", "--boost", "30", "--odds", "+150", "--ref=+150/-170", "--max-stake", "25"])
     assert "30% -> +195" in out
     assert "EV without boost:  -4.1%" in out and "EV with boost:     +13.2%" in out

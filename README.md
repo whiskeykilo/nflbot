@@ -177,7 +177,7 @@ The main poll can only price a Hard Rock line if Pinnacle’s main line is the s
 - Only exact line matches are priced. Hard Rock’s main line can match an alternate line at another book.
 - Reference: Pinnacle if it quotes the line (`Ref: Pinnacle` in the alert). If not, the median of at least `EVENT_MIN_BOOKS` other books (`Ref: consensus of N books`). A consensus of soft books is a weaker reference, so it needs `MIN_EDGE_EVENT` (5%).
 - Alternate spreads and totals are stored as `SPREAD` / `TOTAL` and are graded. Player props are stored but get no CLV and no grade.
-- Not tested against the live API. Which books and markets The Odds API returns for Hard Rock can change; the log line `Event scan …: N Hard Rock quote(s) priced` shows what it found.
+- Checked against the live API (January 2027): an event call with 10 books costs 1 credit per market; Hard Rock and Pinnacle both return alternate spreads and `player_points`. Coverage can change; the log line `Event scan …: N Hard Rock quote(s) priced` shows what the bot found.
 
 ---
 
