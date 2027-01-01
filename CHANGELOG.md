@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+- Docker image defaults: alternate spreads on (`EVENT_MARKETS=alternate_spreads`, `EVENT_SCAN_MAX=1`), totals off in the main poll (`MARKETS=h2h,spreads`). Worst case stays at 3 credits per poll.
 - Totals: price Hard Rock Over/Under against Pinnacle (`MARKETS`, 3 credits per poll by default).
 - Whole-number lines: price a spread or total when Pinnacle quotes the same whole line.
 - More sports: `SPORTS` scans any sport with two-way markets; non-NFL sports poll daily at `DAILY_POLL_TIMES`.
