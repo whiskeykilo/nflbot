@@ -1,4 +1,4 @@
-"""Parse Hard Rock NFL spread and moneyline odds from The Odds API events.
+"""Parse Hard Rock spread, moneyline and total odds from The Odds API events.
 
 The Hard Rock sportsbook does not provide an officially documented public
 API, but their odds are available through `the-odds-api.com`. The HTTP call
@@ -19,6 +19,8 @@ Only the fields required by :mod:`app.main` are exposed:
     The spread (handicap) in points for each team.
 ``ml_home`` / ``ml_away``
     American moneyline odds for each team.
+``total`` / ``odds_over`` / ``odds_under``
+    The game total in points and the American odds for each side.
 
 Quotes older than ``max_quote_age_s`` are dropped (fields stay ``None``).
 """
@@ -90,6 +92,7 @@ def parse_hr_games(
         odds_home = odds_away = None
         line_home = line_away = None
         ml_home = ml_away = None
+        total = odds_over = odds_under = None
         bm = find_bookmaker(event, HR_KEYS)
         if bm:
             markets = {}
@@ -119,6 +122,14 @@ def parse_hr_games(
                     ml_home = _to_int(outcomes[home_team].get("price"))
                 if away_team is not None and away_team in outcomes:
                     ml_away = _to_int(outcomes[away_team].get("price"))
+            market_total = markets.get("totals")
+            if market_total:
+                outcomes = {o.get("name"): o for o in market_total.get("outcomes", [])}
+                over, under = outcomes.get("Over"), outcomes.get("Under")
+                if over and under and over.get("point") is not None and over.get("point") == under.get("point"):
+                    total = over.get("point")
+                    odds_over = _to_int(over.get("price"))
+                    odds_under = _to_int(under.get("price"))
 
         games.append(
             {
@@ -133,6 +144,9 @@ def parse_hr_games(
                 "line_away": line_away,
                 "ml_home": ml_home,
                 "ml_away": ml_away,
+                "total": total,
+                "odds_over": odds_over,
+                "odds_under": odds_under,
             }
         )
 

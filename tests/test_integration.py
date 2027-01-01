@@ -31,7 +31,7 @@ def test_integration_run_once_pushes_and_persists(monkeypatch, tmp_path):
         }
     ]
 
-    monkeypatch.setattr(app_main, "fetch_odds_events", lambda: [])
+    monkeypatch.setattr(app_main, "fetch_odds_events", lambda *a, **k: [])
     monkeypatch.setattr(app_main, "parse_hr_games", lambda events, **kw: games)
 
     # Mock Pinnacle favorite ladder with fair p_fav_cover at -2.5
@@ -93,7 +93,7 @@ def test_integration_run_once_moneyline(monkeypatch, tmp_path):
             "ml_away": 105,
         }
     ]
-    monkeypatch.setattr(app_main, "fetch_odds_events", lambda: [])
+    monkeypatch.setattr(app_main, "fetch_odds_events", lambda *a, **k: [])
     monkeypatch.setattr(app_main, "parse_hr_games", lambda events, **kw: games)
     ref = {
         "G2": {
@@ -137,7 +137,7 @@ def test_integration_positive_odds_format(monkeypatch, tmp_path):
             "ml_away": 120,
         }
     ]
-    monkeypatch.setattr(app_main, "fetch_odds_events", lambda: [])
+    monkeypatch.setattr(app_main, "fetch_odds_events", lambda *a, **k: [])
     monkeypatch.setattr(app_main, "parse_hr_games", lambda events, **kw: games)
     ref = {"G3": {"fav_ladder": {}, "ml": {"home": 0.45, "away": 0.55}}}
     monkeypatch.setattr(app_main, "reference_probs_from_events", lambda events, gs, **kw: ref)
@@ -163,7 +163,7 @@ def _ml_game(ml_home, ml_away):
 
 def _setup(monkeypatch, games, ref):
     pushed = []
-    monkeypatch.setattr(app_main, "fetch_odds_events", lambda: [])
+    monkeypatch.setattr(app_main, "fetch_odds_events", lambda *a, **k: [])
     monkeypatch.setattr(app_main, "parse_hr_games", lambda events, **kw: games)
     monkeypatch.setattr(app_main, "reference_probs_from_events", lambda events, gs, **kw: ref)
     monkeypatch.setattr(app_main, "push", lambda title, lines: pushed.append((title, lines)))
@@ -216,7 +216,7 @@ def test_integration_clv_and_grading(monkeypatch, tmp_path):
         "scores": [{"name": "HOM", "score": "20"}, {"name": "AWY", "score": "24"}],
     }]
     calls = []
-    monkeypatch.setattr(app_main, "fetch_scores", lambda days_from=3: calls.append(days_from) or scores)
+    monkeypatch.setattr(app_main, "fetch_scores", lambda sport, days_from=3: calls.append(sport) or scores)
     pushed.clear()
     app_main.grade_results()
     with sqlite3.connect(store.DB_PATH) as conn:
@@ -227,4 +227,88 @@ def test_integration_clv_and_grading(monkeypatch, tmp_path):
 
     # Nothing left to grade: no second scores call.
     app_main.grade_results()
-    assert calls == [3]
+    assert calls == ["americanfootball_nfl"]
+
+
+def test_integration_totals_alert(monkeypatch, tmp_path):
+    """Hard Rock Under 44.5 at +105 against a fair 51%: +4.6% EV."""
+    store.DB_PATH = str(tmp_path / "totals.sqlite")
+    game = dict(_ml_game(None, None), total=44.5, odds_over=-125, odds_under=105)
+    ref = {"G4": {
+        "fav_ladder": {}, "over_ladder": {-44.5: 0.48}, "over_ladder_hi": {-44.5: 0.49},
+        "prices": {"over": {44.5: -104}, "under": {44.5: -106}},
+    }}
+    pushed = _setup(monkeypatch, [game], ref)
+    app_main.run_once()
+    assert pushed and "* Pick: Under 44.5 at +105" in pushed[0][1][0]
+    with sqlite3.connect(store.DB_PATH) as conn:
+        row = conn.execute("SELECT market, side, line, ref_odds, sport FROM signals").fetchone()
+    assert row == ("TOTAL", "under", 44.5, -106, "americanfootball_nfl")
+
+
+def test_integration_other_sport(monkeypatch, tmp_path):
+    """The same pipeline runs for another sport: title, ledger and grading use its key."""
+    store.DB_PATH = str(tmp_path / "nba.sqlite")
+    ref = {"G4": {"fav_ladder": {}, "ml": {"home": 0.45, "away": 0.50, "prices": {"home": 118, "away": -125}}}}
+    pushed = _setup(monkeypatch, [_ml_game(-115, 110)], ref)
+    fetched = []
+    monkeypatch.setattr(app_main, "fetch_odds_events", lambda sport, markets: fetched.append(sport) or [])
+
+    app_main.run_once("basketball_nba")
+    assert fetched == ["basketball_nba"]
+    assert pushed[0][0] == "NBA +EV Signals on Hard Rock Bet"
+    with sqlite3.connect(store.DB_PATH) as conn:
+        assert conn.execute("SELECT sport FROM signals").fetchone() == ("basketball_nba",)
+        conn.execute("UPDATE signals SET start_utc = ?", (app_main._utc_iso(
+            app_main.datetime.now(app_main.timezone.utc) - app_main.timedelta(hours=6)),))
+    scores = [{"id": "G4", "completed": True, "home_team": "HOM", "away_team": "AWY",
+               "scores": [{"name": "HOM", "score": "101"}, {"name": "AWY", "score": "99"}]}]
+    asked = []
+    monkeypatch.setattr(app_main, "fetch_scores", lambda sport, days_from=3: asked.append(sport) or scores)
+    app_main.grade_results()
+    assert asked == ["basketball_nba"]
+    with sqlite3.connect(store.DB_PATH) as conn:
+        assert conn.execute("SELECT result FROM signals").fetchone() == ("L",)
+
+
+def test_integration_event_scan(monkeypatch, tmp_path):
+    """Opt-in scan: an alternate line priced by Pinnacle and a prop priced by consensus."""
+    store.DB_PATH = str(tmp_path / "scan.sqlite")
+    soon = app_main._utc_iso(app_main.datetime.now(app_main.timezone.utc) + app_main.timedelta(hours=2))
+    game = dict(_ml_game(-150, 130), start_utc=soon)
+    ref = {"G4": {"fav_ladder": {}, "ml": {"home": 0.58, "away": 0.41, "prices": {"home": -150, "away": 130}}}}
+    pushed = _setup(monkeypatch, [game], ref)
+    monkeypatch.setattr(app_main, "BANKROLL", 1000.0)
+    monkeypatch.setattr(app_main, "EVENT_MARKETS", ("alternate_spreads", "player_pass_yds"))
+    monkeypatch.setattr(app_main, "_EVENT_SCANNED", {})
+
+    def prop(key, over, under):
+        return {"key": key, "markets": [{"key": "player_pass_yds", "outcomes": [
+            {"name": "Over", "description": "Q. Back", "price": over, "point": 250.5},
+            {"name": "Under", "description": "Q. Back", "price": under, "point": 250.5}]}]}
+
+    def alt(key, home, away):
+        return {"key": key, "markets": [{"key": "alternate_spreads", "outcomes": [
+            {"name": "HOM", "price": home, "point": -3.5}, {"name": "AWY", "price": away, "point": 3.5}]}]}
+
+    extra = {"id": "G4", "home_team": "HOM", "away_team": "AWY", "bookmakers": [
+        {"key": "hardrockbet", "markets": alt("x", 130, -160)["markets"] + prop("x", 115, -145)["markets"]},
+        alt("pinnacle", 110, -122),                       # fair HOM -3.5 about 46%: +130 is +EV
+        prop("fanduel", -115, -115), prop("draftkings", -112, -118), prop("betmgm", -118, -112),
+    ]}
+    calls = []
+    monkeypatch.setattr(app_main, "fetch_event_odds",
+                        lambda sport, event_id, markets, books: calls.append((event_id, markets, len(books))) or extra)
+
+    app_main.run_once()
+    assert calls == [("G4", ("alternate_spreads", "player_pass_yds"), 10)]
+    text = "".join(pushed[0][1])
+    assert "* Pick: HOM -3.5 at +130" in text and "* Ref: Pinnacle" in text
+    assert "* Pick: Q. Back Over 250.5 (pass yds) at +115" in text and "* Ref: consensus of 3 books" in text
+    with sqlite3.connect(store.DB_PATH) as conn:
+        markets = sorted(r[0] for r in conn.execute("SELECT market FROM signals"))
+    assert markets == ["SPREAD", "player_pass_yds"]
+
+    # The game was just scanned: the next poll does not spend credits on it again.
+    app_main.run_once()
+    assert len(calls) == 1

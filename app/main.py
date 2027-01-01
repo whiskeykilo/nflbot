@@ -1,13 +1,17 @@
 import os, time, schedule, logging, requests
 from typing import List, Dict
 from datetime import datetime, timezone, timedelta
-from app.adapters.odds_api import fetch_odds_events, fetch_scores, board_signature
+from app.adapters.odds_api import (
+    fetch_odds_events, fetch_event_odds, fetch_scores, board_signature, save_snapshot,
+    sport_label, HR_KEYS, REF_KEY, NFL,
+)
 from app.adapters.hardrock_odds import parse_hr_games
 from app.adapters.reference_probs import reference_probs_from_events
 from app.core.errors import OddsApiQuotaError
 from app.core.ev import expected_value_per_dollar, kelly_fraction, break_even_prob, payout_multiple
 from app.core.grade import final_scores, grade_signal
-from app.core.spreads import map_hr_to_probs as map_probs
+from app.core.pricing import spread_probs, total_probs
+from app.core.scan import merge_events, scan_event
 from app.core import store
 from app.core.store import save_signal
 from app.core.notify import push
@@ -17,9 +21,12 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
-_LAST_SIG: str | None = None
-_SKIP_NEXT: bool = False
+# Per-sport state for change detection ("banking" a poll).
+_LAST_SIG: Dict[str, str] = {}
+_SKIP_NEXT: Dict[str, bool] = {}
 _QUOTA_NOTIFIED_FOR: tuple[int, int] | None = None
+# Event id -> time of the last event-market scan.
+_EVENT_SCANNED: Dict[str, float] = {}
 
 BANKROLL        = float(os.getenv("BANKROLL","500"))
 def _clamp_edge(value: str, floor: float = 0.03) -> float:
@@ -28,6 +35,10 @@ def _clamp_edge(value: str, floor: float = 0.03) -> float:
     except (TypeError, ValueError):
         return floor
     return parsed if parsed >= floor else floor
+
+
+def _csv(value: str) -> tuple[str, ...]:
+    return tuple(x.strip() for x in (value or "").split(",") if x.strip())
 
 
 MIN_EDGE        = _clamp_edge(os.getenv("MIN_EDGE", "0.03"))
@@ -44,7 +55,29 @@ MAX_QUOTE_AGE_MIN = float(os.getenv("MAX_QUOTE_AGE_MIN", "20"))
 ML_PROB_MARGIN  = float(os.getenv("ML_PROB_MARGIN", "0.01"))
 # Local time of the daily results check (calls the scores API only if needed).
 GRADE_RUN_TIME  = os.getenv("GRADE_RUN_TIME", "10:00")
-TITLE      = "NFL +EV Signals on Hard Rock Bet"
+
+# Sports to scan (The Odds API sport keys). The NFL keeps its weekly schedule;
+# every other sport is polled each day at DAILY_POLL_TIMES.
+SPORTS          = _csv(os.getenv("SPORTS", NFL)) or (NFL,)
+DAILY_POLL_TIMES = _csv(os.getenv("DAILY_POLL_TIMES", "12:00,18:15"))
+# Featured markets per poll: 1 credit each.
+MARKETS         = tuple(
+    m for m in _csv(os.getenv("MARKETS", "h2h,spreads,totals")) if m in ("h2h", "spreads", "totals")
+) or ("h2h", "spreads", "totals")
+# Credits per month on your Odds API plan; used only for the startup estimate.
+MONTHLY_CREDITS = int(os.getenv("MONTHLY_CREDITS", "500"))
+
+# Event markets (alternate lines, player props): off unless EVENT_MARKETS is set.
+# Each scanned game costs 1 credit per market.
+EVENT_MARKETS   = _csv(os.getenv("EVENT_MARKETS", ""))
+EVENT_BOOKS     = _csv(os.getenv(
+    "EVENT_BOOKS", "fanduel,draftkings,betmgm,williamhill_us,betrivers,fanatics,betonlineag,bovada"
+))
+EVENT_SCAN_MAX  = int(os.getenv("EVENT_SCAN_MAX", "2"))          # games per poll
+EVENT_SCAN_HOURS = float(os.getenv("EVENT_SCAN_HOURS", "6"))     # only games this close to kickoff
+EVENT_SCAN_GAP_MIN = float(os.getenv("EVENT_SCAN_GAP_MIN", "180"))  # min minutes between scans of a game
+EVENT_MIN_BOOKS = int(os.getenv("EVENT_MIN_BOOKS", "3"))         # books needed for a consensus price
+MIN_EDGE_EVENT  = _clamp_edge(os.getenv("MIN_EDGE_EVENT", "0.05"))  # EV floor against a consensus price
 
 BASE_SPREAD_EDGE = max(MIN_EDGE, 0.03)
 BASE_ML_EDGE = max(MIN_EDGE_ML, 0.03)
@@ -53,11 +86,30 @@ BASE_ML_EDGE = max(MIN_EDGE_ML, 0.03)
 SUNDAY_RUN_TIME  = os.getenv("SUNDAY_RUN_TIME", "12:00")
 WEEKDAY_RUN_TIME = os.getenv("WEEKDAY_RUN_TIME", "09:00")
 
+MAX_NOTIFICATIONS = 5
+
+# Team abbreviations for cleaner logs/notifications (other sports use full names)
+TEAM_ABBR = {
+    "Arizona Cardinals":"ARI","Atlanta Falcons":"ATL","Baltimore Ravens":"BAL","Buffalo Bills":"BUF",
+    "Carolina Panthers":"CAR","Chicago Bears":"CHI","Cincinnati Bengals":"CIN","Cleveland Browns":"CLE",
+    "Dallas Cowboys":"DAL","Denver Broncos":"DEN","Detroit Lions":"DET","Green Bay Packers":"GB",
+    "Houston Texans":"HOU","Indianapolis Colts":"IND","Jacksonville Jaguars":"JAX","Kansas City Chiefs":"KC",
+    "Las Vegas Raiders":"LV","Los Angeles Chargers":"LAC","Los Angeles Rams":"LAR","Miami Dolphins":"MIA",
+    "Minnesota Vikings":"MIN","New England Patriots":"NE","New Orleans Saints":"NO","New York Giants":"NYG",
+    "New York Jets":"NYJ","Philadelphia Eagles":"PHI","Pittsburgh Steelers":"PIT","San Francisco 49ers":"SF",
+    "Seattle Seahawks":"SEA","Tampa Bay Buccaneers":"TB","Tennessee Titans":"TEN","Washington Commanders":"WAS",
+}
+def abbr(name: str) -> str: return TEAM_ABBR.get(name, name)
+
 def clamp(x, lo, hi): return max(lo, min(hi, x))
 
 
+def _title(sport: str) -> str:
+    return f"{sport_label(sport)} +EV Signals on Hard Rock Bet"
+
+
 def _spread_edge_threshold(meta: Dict[str, bool] | None, line: float | int | None) -> float:
-    """Return the minimum EV required for a spread opportunity."""
+    """Return the minimum EV required for a spread or total opportunity."""
 
     thr = BASE_SPREAD_EDGE
     if line is None:
@@ -75,6 +127,11 @@ def _spread_edge_threshold(meta: Dict[str, bool] | None, line: float | int | Non
     return thr
 
 
+def _long_odds_edge(odds: int) -> float:
+    """EV needed to survive an error of ML_PROB_MARGIN in the fair probability."""
+    return ML_PROB_MARGIN * (payout_multiple(int(odds)) + 1.0)
+
+
 def _ml_edge_threshold(odds: int | None) -> float:
     """Return the minimum EV required for a moneyline opportunity.
 
@@ -85,31 +142,25 @@ def _ml_edge_threshold(odds: int | None) -> float:
     thr = BASE_ML_EDGE
     if odds is None:
         return thr
-    return max(thr, ML_PROB_MARGIN * (payout_multiple(int(odds)) + 1.0))
+    return max(thr, _long_odds_edge(odds))
 
 
 def _spread_probs(pr: Dict | None, line: float):
-    """Map a Hard Rock spread to conservative (p_win, p_push, p_lose, meta).
+    """Map a Hard Rock spread to conservative (p_win, p_push, p_lose, meta)."""
+    return spread_probs(pr, line, MAX_INTERP_GAP)
 
-    The favorite side uses the low favorite ladder. The underdog side uses the
-    high one, which gives the low underdog probability.
-    """
 
-    pr = pr or {}
-    ladder = pr.get("fav_ladder") or {}
-    if line > 0:
-        ladder = pr.get("fav_ladder_hi") or ladder
-    if not ladder:
-        return None
-    return map_probs("", float(line), ladder, MAX_INTERP_GAP)
+def _total_probs(pr: Dict | None, side: str, total: float):
+    """Map a Hard Rock Over/Under to conservative (p_win, p_push, p_lose, meta)."""
+    return total_probs(pr, side, total, MAX_INTERP_GAP)
 
 
 def _utc_iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _update_closing(ref: Dict[str, Dict]) -> None:
-    """Snapshot the Pinnacle fair price for every open signal.
+def _update_closing(ref: Dict[str, Dict], sport: str = NFL) -> None:
+    """Snapshot the Pinnacle fair price for every open signal of ``sport``.
 
     Runs on each poll before new alerts are saved. The last snapshot before
     kickoff is the closing line. CLV is the EV of the alerted price against
@@ -117,7 +168,7 @@ def _update_closing(ref: Dict[str, Dict]) -> None:
     """
 
     try:
-        signals = store.open_signals(_utc_iso(datetime.now(timezone.utc)))
+        signals = store.open_signals(_utc_iso(datetime.now(timezone.utc)), sport)
     except Exception:
         logger.exception("Could not read open signals for closing-line update")
         return
@@ -134,11 +185,11 @@ def _update_closing(ref: Dict[str, Dict]) -> None:
 def _snapshot_close(sig: Dict, pr: Dict | None) -> int:
     """Store the current Pinnacle price for one open signal. Returns 1 if stored."""
 
-    side = sig["side"]
-    if not pr or side not in ("home", "away"):
+    side, market = sig["side"], sig["market"]
+    if not pr:
         return 0
     p = line = ref_odds = clv = None
-    if sig["market"] == "ML":
+    if market == "ML":
         ml = pr.get("ml") or {}
         p = ml.get(side)
         ref_odds = (ml.get("prices") or {}).get(side)
@@ -149,7 +200,10 @@ def _snapshot_close(sig: Dict, pr: Dict | None) -> int:
         if prices:
             line = min(prices, key=lambda x: abs(x - sig["line"]))
             ref_odds = prices[line]
-        mp = _spread_probs(pr, float(sig["line"]))
+        if market == "TOTAL":
+            mp = _total_probs(pr, side, float(sig["line"]))
+        else:
+            mp = _spread_probs(pr, float(sig["line"]))
         if mp is not None:
             p, p_push = mp[0], mp[1]
             clv = expected_value_per_dollar(p, sig["odds"], p_push)
@@ -173,7 +227,7 @@ def _kpi_lines() -> List[str]:
         roi = (total["pnl"] / total["staked"] * 100) if total["staked"] else 0.0
         lines.append(
             f"Paper record: {total['wins']}-{total['losses']}-{total['pushes']}, "
-f"PnL {'-' if total['pnl'] < 0 else '+'}${abs(total['pnl']):.2f} (ROI {roi:+.1f}%)"
+            f"PnL {'-' if total['pnl'] < 0 else '+'}${abs(total['pnl']):.2f} (ROI {roi:+.1f}%)"
         )
     return lines
 
@@ -181,9 +235,9 @@ f"PnL {'-' if total['pnl'] < 0 else '+'}${abs(total['pnl']):.2f} (ROI {roi:+.1f}
 def grade_results() -> None:
     """Grade signals for finished games and post a short recap to Discord.
 
-    The scores call costs 2 credits. It is made only when a signal is waiting
-    for a result and its game started 4 hours to 3 days ago (the scores API
-    returns completed games for 3 days).
+    A scores call costs 2 credits per sport. It is made only when a signal is
+    waiting for a result and its game started 4 hours to 3 days ago (the
+    scores API returns completed games for 3 days).
     """
 
     now = datetime.now(timezone.utc)
@@ -195,32 +249,33 @@ def grade_results() -> None:
     if not pending:
         logger.info("No signals waiting for results; skipping scores call")
         return
-    try:
-        events = fetch_scores(days_from=3)
-    except OddsApiQuotaError as qe:
-        logger.error("Odds API quota/rate limit encountered fetching scores: %s", qe)
-        return
-    except Exception:
-        logger.exception("Failed to fetch scores")
-        return
-    scores = {e.get("id"): final_scores(e) for e in events}
     tally = {"W": 0, "L": 0, "P": 0}
-    for sig in pending:
-        score = scores.get(sig["game_id"])
-        if not score:
-            continue
+    for sport in sorted({sig["sport"] for sig in pending}):
         try:
-            result, pnl = grade_signal(sig, *score)
-            store.set_result(sig["id"], result, pnl)
+            events = fetch_scores(sport, days_from=3)
+        except OddsApiQuotaError as qe:
+            logger.error("Odds API quota/rate limit encountered fetching scores: %s", qe)
+            break
         except Exception:
-            logger.exception("Could not grade signal %s", sig.get("id"))
+            logger.exception("Failed to fetch %s scores", sport_label(sport))
             continue
-        tally[result] += 1
+        scores = {e.get("id"): final_scores(e) for e in events}
+        for sig in pending:
+            score = scores.get(sig["game_id"]) if sig["sport"] == sport else None
+            if not score:
+                continue
+            try:
+                result, pnl = grade_signal(sig, *score)
+                store.set_result(sig["id"], result, pnl)
+            except Exception:
+                logger.exception("Could not grade signal %s", sig.get("id"))
+                continue
+            tally[result] += 1
     graded = sum(tally.values())
     logger.info("Graded %d of %d pending signal(s)", graded, len(pending))
     if graded:
         push(
-            TITLE + " - Results",
+            "Hard Rock Bet +EV Signals - Results",
             [f"Graded {graded} signal(s): {tally['W']}-{tally['L']}-{tally['P']} (W-L-P)"] + _kpi_lines(),
         )
 
@@ -239,21 +294,6 @@ def _passes_threshold(alert: Dict[str, object]) -> bool:
         else:
             threshold = BASE_SPREAD_EDGE
     return edge >= threshold - 1e-9
-
-def _hr_signature(games: list[dict]) -> str:
-    try:
-        items = []
-        for g in games:
-            items.append((
-                g.get("game_id"),
-                g.get("line_home"), g.get("line_away"),
-                g.get("odds_home"), g.get("odds_away"),
-                g.get("ml_home"), g.get("ml_away"),
-            ))
-        items.sort()
-        return str(items)
-    except Exception:
-        return ""
 
 def _current_month_key(now: datetime | None = None) -> tuple[int, int]:
     now = now or datetime.now(timezone.utc)
@@ -283,7 +323,7 @@ def _notify_quota_once(now: datetime | None = None) -> None:
         )
         return
     push(
-        TITLE + " - Quota",
+        "Hard Rock Bet +EV Signals - Quota",
         [
             "The Odds API credits are exhausted or rate-limited.",
             "Skipping this run to preserve budget.",
@@ -306,11 +346,209 @@ def _extract_ref_prob_reason(exc: Exception) -> str | None:
     return None
 
 
-def run_once():
+def _candidate(g: Dict, sport: str, market: str, side: str, pick: str, odds: int,
+               p_win: float, p_push: float, thr: float, line: float | None,
+               ref_odds: int | None, note: str | None = None) -> Dict:
+    """Build one priced opportunity (EV, Kelly, stake) for a Hard Rock quote."""
+
+    k = kelly_fraction(p_win, odds, p_push)
+    return {
+        "game_id": g["game_id"], "sport": sport, "market": market, "pick": pick, "odds": odds,
+        "p_true": p_win, "p_be": break_even_prob(odds, p_push), "p_push": p_push,
+        "edge": expected_value_per_dollar(p_win, odds, p_push), "kelly": k,
+        "stake": round(BANKROLL * clamp(KELLY_FRAC * max(0, k), 0.0, MAX_UNIT), 2),
+        "threshold": thr, "side": side, "line": line, "ref_odds": ref_odds, "note": note,
+        "event": f"{g['away']} @ {g['home']}", "start": g["start_utc"],
+    }
+
+
+def _candidates(g: Dict, pr: Dict, sport: str) -> List[Dict]:
+    """Price every Hard Rock spread, total and moneyline side that has a reference."""
+
+    out: List[Dict] = []
+    prices = pr.get("prices") or {}
+    for side in ("home", "away"):
+        odds, line = g.get(f"odds_{side}"), g.get(f"line_{side}")
+        if odds is None or line is None:
+            continue
+        mp = _spread_probs(pr, float(line))
+        if mp is None:
+            continue
+        p_win, p_push, _, meta = mp
+        out.append(_candidate(
+            g, sport, "SPREAD", side, f"{g[side]} {float(line):+.1f}", odds, p_win, p_push,
+            _spread_edge_threshold(meta, line), float(line), (prices.get(side) or {}).get(float(line)),
+        ))
+    total = g.get("total")
+    for side in ("over", "under"):
+        odds = g.get(f"odds_{side}")
+        if odds is None or total is None:
+            continue
+        mp = _total_probs(pr, side, float(total))
+        if mp is None:
+            continue
+        p_win, p_push, _, meta = mp
+        # Line 0.0: the 3 and 7 key numbers are for spreads, not totals.
+        out.append(_candidate(
+            g, sport, "TOTAL", side, f"{side.title()} {float(total):.1f}", odds, p_win, p_push,
+            _spread_edge_threshold(meta, 0.0), float(total), (prices.get(side) or {}).get(float(total)),
+        ))
+    ml = pr.get("ml") or {}
+    for side in ("home", "away"):
+        odds, p_true = g.get(f"ml_{side}"), ml.get(side)
+        if odds is None or p_true is None:
+            continue
+        out.append(_candidate(
+            g, sport, "ML", side, f"{g[side]} ML", odds, p_true, 0.0,
+            _ml_edge_threshold(odds), None, (ml.get("prices") or {}).get(side),
+        ))
+    return out
+
+
+def _best_per_market(cands: List[Dict]) -> List[Dict]:
+    """Keep the best side of each market if it clears its threshold and a $1 stake."""
+
+    alerts = []
+    for market in ("SPREAD", "TOTAL", "ML"):
+        sides = [c for c in cands if c["market"] == market]
+        if not sides:
+            continue
+        best = max(sides, key=lambda c: c["edge"])
+        if best["edge"] >= best["threshold"] and best["stake"] >= 1.0:
+            alerts.append(best)
+    return alerts
+
+
+def _unpriced_lines(g: Dict, cands: List[Dict]) -> List[str]:
+    """Hard Rock spread/total lines that no Pinnacle quote could price."""
+
+    priced = {c["market"] for c in cands}
+    out = []
+    if g.get("line_home") is not None and "SPREAD" not in priced:
+        out.append(f"spread {float(g['line_home']):+.1f}")
+    if g.get("total") is not None and "TOTAL" not in priced:
+        out.append(f"total {float(g['total']):.1f}")
+    return out
+
+
+def _log_game(g: Dict, cands: List[Dict]) -> None:
+    parts = []
+    for c in cands:
+        team = g.get(c["side"])  # None for Over/Under
+        pick = c["pick"].replace(team, abbr(team)) if team else c["pick"]
+        ref = f" (P {c['ref_odds']:+d})" if c.get("ref_odds") is not None else ""
+        parts.append(f"{pick} {c['odds']:+d}{ref} {c['edge']*100:+.1f}%")
+    unpriced = _unpriced_lines(g, cands)
+    if unpriced:
+        parts.append("no Pinnacle price at " + ", ".join(unpriced))
+    logger.info(
+        "%s @ %s - %s | %s",
+        abbr(g.get("away", "")), abbr(g.get("home", "")), g.get("start_utc"),
+        " | ".join(parts) if parts else "no Hard Rock quotes",
+    )
+
+
+def _event_pick(g: Dict, q: Dict) -> str:
+    """Pick text for an event-market quote, in the same form as the main poll."""
+
+    market, side, line = q["market"], q["side"], q["line"]
+    if market == "ML":
+        return f"{g[side]} ML"
+    if market == "SPREAD":
+        return f"{g[side]} {line:+.1f}"
+    if market == "TOTAL":
+        return f"{side.title()} {line:.1f}"
+    label = market.replace("player_", "").replace("_", " ")
+    who = f"{q['player']} " if q.get("player") else ""
+    point = f" {line:g}" if line is not None else ""
+    return f"{who}{side.title()}{point} ({label})"
+
+
+def _event_candidate(g: Dict, sport: str, q: Dict) -> Dict:
+    """Turn a scan result into a priced opportunity with its EV threshold."""
+
+    odds, line, market = q["odds"], q["line"], q["market"]
+    whole = line is not None and abs(line - round(line)) < 1e-6
+    if q["source"] == "consensus":
+        # A consensus of soft books is a weaker reference than Pinnacle.
+        thr = max(MIN_EDGE_EVENT, 2.0 * _long_odds_edge(odds))
+        note = f"Ref: consensus of {q['books']} books"
+    else:
+        base = BASE_ML_EDGE if market == "ML" else _spread_edge_threshold({"whole": whole}, 0.0)
+        thr = max(base, _long_odds_edge(odds))
+        note = "Ref: Pinnacle"
+    return _candidate(g, sport, market, q["side"], _event_pick(g, q), odds, q["p"], 0.0, thr, line, q["ref_odds"], note)
+
+
+def _event_books() -> tuple[str, ...]:
+    """Books for an event-odds call. Up to 10 books cost the same as one region."""
+
+    books = (HR_KEYS[0], REF_KEY) + tuple(b for b in EVENT_BOOKS if b not in HR_KEYS + (REF_KEY,))
+    if len(books) > 10:
+        logger.warning("EVENT_BOOKS gives %d books; more than 10 raises the cost of each event call", len(books))
+    return books
+
+
+def _scan_event_markets(sport: str, events: List[Dict], games: List[Dict],
+                        alerted: set, unpriced: set, max_age_s: float) -> List[Dict]:
+    """Price Hard Rock's event markets for the next few games (opt-in, costs credits).
+
+    ``alerted`` holds (game_id, market) pairs the main poll already alerted;
+    those markets are skipped to avoid a second, correlated alert. Games in
+    ``unpriced`` (a main line that Pinnacle's main line could not price) go
+    first: alternate lines help them the most.
+    """
+
+    now = datetime.now(timezone.utc)
+    horizon = _utc_iso(now + timedelta(hours=EVENT_SCAN_HOURS))
+    due = [
+        g for g in games
+        if g["start_utc"] <= horizon
+        and time.time() - _EVENT_SCANNED.get(g["game_id"], 0.0) >= EVENT_SCAN_GAP_MIN * 60.0
+    ]
+    due.sort(key=lambda g: (g["game_id"] not in unpriced, g["start_utc"]))
+    featured = {e.get("id"): e for e in events}
+    alerts: List[Dict] = []
+    for g in due[:max(0, EVENT_SCAN_MAX)]:
+        try:
+            extra = fetch_event_odds(sport, g["game_id"], EVENT_MARKETS, _event_books())
+        except OddsApiQuotaError as qe:
+            logger.error("Odds API quota/rate limit encountered fetching event odds: %s", qe)
+            break
+        except Exception:
+            logger.exception("Failed to fetch event odds for %s @ %s", g["away"], g["home"])
+            continue
+        _EVENT_SCANNED[g["game_id"]] = time.time()
+        if extra.get("id") != g["game_id"]:
+            logger.warning("Event odds for %s @ %s came back empty or for another game; skipped", g["away"], g["home"])
+            continue
+        merged = merge_events(featured.get(g["game_id"]) or {}, extra)
+        quotes = scan_event(merged, HR_KEYS, REF_KEY, now, EVENT_MIN_BOOKS, max_age_s)
+        best: Dict[tuple, Dict] = {}
+        for q in quotes:
+            if (g["game_id"], q["market"]) in alerted:
+                continue
+            cand = _event_candidate(g, sport, q)
+            if cand["edge"] < cand["threshold"] or cand["stake"] < 1.0:
+                continue
+            key = (q["market"], q.get("player") or "")
+            if key not in best or cand["edge"] > best[key]["edge"]:
+                best[key] = cand
+        logger.info(
+            "Event scan %s @ %s: %d Hard Rock quote(s) priced, %d above threshold",
+            abbr(g["away"]), abbr(g["home"]), len(quotes), len(best),
+        )
+        alerts.extend(best.values())
+    return alerts
+
+
+def run_once(sport: str | None = None):
+    sport = sport or SPORTS[0]
+    title = _title(sport)
     _reset_quota_notice()
     # One call returns Hard Rock and Pinnacle together (same cost as one book).
     try:
-        events = fetch_odds_events()
+        events = fetch_odds_events(sport, MARKETS)
     except OddsApiQuotaError as qe:
         logger.error("Odds API quota/rate limit encountered fetching odds: %s", qe)
         _notify_quota_once()
@@ -321,21 +559,21 @@ def run_once():
         message = "Failed to fetch Hard Rock and Pinnacle odds; aborting."
         if reason:
             message = f"Failed to fetch Hard Rock and Pinnacle odds ({reason}); aborting."
-        push(TITLE + " - Error", [message])
+        push(title + " - Error", [message])
         return
+    save_snapshot(sport, events, os.path.dirname(store.DB_PATH) or ".")
     max_age_s = MAX_QUOTE_AGE_MIN * 60.0
     games = parse_hr_games(events, days_from=MAX_DAYS_AHEAD, max_quote_age_s=max_age_s)
-    logger.info("Fetched %d upcoming games from Hard Rock (spreads & MLs)", len(games))
+    logger.info("Fetched %d upcoming %s games from Hard Rock", len(games), sport_label(sport))
     if not games:
-        logger.info("No upcoming Hard Rock NFL games found; skipping notifications.")
+        logger.info("No upcoming Hard Rock %s games found; skipping notifications.", sport_label(sport))
         return
-    # Change detection: bank next poll if nothing moved
-    global _LAST_SIG, _SKIP_NEXT
-    sig = board_signature(events) + _hr_signature(games)
-    if _LAST_SIG is not None and sig == _LAST_SIG:
+    # Change detection: bank next poll if nothing moved at either book
+    sig = board_signature(events)
+    if _LAST_SIG.get(sport) is not None and sig == _LAST_SIG[sport]:
         logger.debug("No movement since last sample; will skip next scheduled poll to bank budget")
-        _SKIP_NEXT = True
-    _LAST_SIG = sig
+        _SKIP_NEXT[sport] = True
+    _LAST_SIG[sport] = sig
     ref = reference_probs_from_events(events, games, max_quote_age_s=max_age_s)
     # Only consider games that have Pinnacle reference probabilities
     games = [g for g in games if g["game_id"] in ref]
@@ -343,276 +581,31 @@ def run_once():
     if not games:
         logger.info("No upcoming games matched Pinnacle references; skipping notifications.")
         return
-    _update_closing(ref)
-    def _interp_prob(side_map: Dict[float, float], target: float) -> float | None:
-        if target in side_map:
-            return side_map[target]
-        if not side_map:
-            return None
-        xs = sorted(side_map.keys())
-        # find neighbors
-        lo = None
-        hi = None
-        for x in xs:
-            if x <= target:
-                lo = x
-            if x >= target and hi is None:
-                hi = x
-        if lo is None or hi is None:
-            return None
-        if lo == hi:
-            return side_map[lo]
-        p_lo = side_map[lo]
-        p_hi = side_map[hi]
-        t = (target - lo) / (hi - lo)
-        return p_lo + t * (p_hi - p_lo)
+    _update_closing(ref, sport)
 
-    def _push_prob(side_map: Dict[float, float], line: float) -> float:
-        # Pushes occur on whole numbers only; approximate mass between +/- 0.5
-        if line is None:
-            return 0.0
-        if abs(line - round(line)) > 1e-6:
-            return 0.0
-        p_m = _interp_prob(side_map, line - 0.5)
-        p_p = _interp_prob(side_map, line + 0.5)
-        if p_m is None or p_p is None:
-            return 0.0
-        return max(0.0, abs(p_m - p_p))
-
-    # Team abbreviations for cleaner logs/notifications
-    TEAM_ABBR = {
-        "Arizona Cardinals":"ARI","Atlanta Falcons":"ATL","Baltimore Ravens":"BAL","Buffalo Bills":"BUF",
-        "Carolina Panthers":"CAR","Chicago Bears":"CHI","Cincinnati Bengals":"CIN","Cleveland Browns":"CLE",
-        "Dallas Cowboys":"DAL","Denver Broncos":"DEN","Detroit Lions":"DET","Green Bay Packers":"GB",
-        "Houston Texans":"HOU","Indianapolis Colts":"IND","Jacksonville Jaguars":"JAX","Kansas City Chiefs":"KC",
-        "Las Vegas Raiders":"LV","Los Angeles Chargers":"LAC","Los Angeles Rams":"LAR","Miami Dolphins":"MIA",
-        "Minnesota Vikings":"MIN","New England Patriots":"NE","New Orleans Saints":"NO","New York Giants":"NYG",
-        "New York Jets":"NYJ","Philadelphia Eagles":"PHI","Pittsburgh Steelers":"PIT","San Francisco 49ers":"SF",
-        "Seattle Seahawks":"SEA","Tampa Bay Buccaneers":"TB","Tennessee Titans":"TEN","Washington Commanders":"WAS",
-    }
-    def abbr(name:str)->str: return TEAM_ABBR.get(name, name)
-
-    # Log concise matched games; only include EV when calculable via ladder
+    alerts: List[Dict] = []
+    candidates: List[Dict] = []
+    unpriced: set = set()
     for g in games:
-        rid = g["game_id"]
-        pr = ref.get(rid, {})
-        oh = g.get("odds_home")
-        oa = g.get("odds_away")
-        lh = g.get("line_home")
-        la = g.get("line_away")
-        ladder = (pr or {}).get("ladder", {})
-        ladder_h = ladder.get("home", {})
-        ladder_a = ladder.get("away", {})
-        fav_ladder = (pr or {}).get("fav_ladder", {})
-        prices = (pr or {}).get("prices", {})
-        prices_h = prices.get("home", {})
-        prices_a = prices.get("away", {})
-        ml_ref = (pr or {}).get("ml", {})
-        ml_ref_prices = ml_ref.get("prices", {})
-        ml_ph = ml_ref.get("home")
-        ml_pa = ml_ref.get("away")
-
-        ev_h = ev_a = None
-        ev_mlh = ev_mla = None
-        skip_parts = []
-        if oh is not None and lh is not None and fav_ladder:
-            mp = _spread_probs(pr, float(lh))
-            if mp is not None:
-                p_win, p_push, _, _meta = mp
-                ev_h = expected_value_per_dollar(p_win, oh, p_push)
-            else:
-                skip_parts.append(f"H {float(lh):+0.1f}")
-        if oa is not None and la is not None and fav_ladder:
-            mp = _spread_probs(pr, float(la))
-            if mp is not None:
-                p_win, p_push, _, _meta = mp
-                ev_a = expected_value_per_dollar(p_win, oa, p_push)
-            else:
-                skip_parts.append(f"A {float(la):+0.1f}")
-
-        mlh = g.get("ml_home")
-        mla = g.get("ml_away")
-        if mlh is not None and ml_ph is not None:
-            ev_mlh = expected_value_per_dollar(ml_ph, mlh, 0.0)
-        if mla is not None and ml_pa is not None:
-            ev_mla = expected_value_per_dollar(ml_pa, mla, 0.0)
-
-        # Choose nearest Pinnacle display prices to HR lines for log context
-        def nearest_price(pr_map:Dict[float,int], target:float):
-            if not pr_map:
-                return None, None
-            key = min(pr_map.keys(), key=lambda x: abs(x-target))
-            return pr_map.get(key), key
-
-        ph, ph_line = (nearest_price(prices_h, float(lh)) if lh is not None else (None, None))
-        pa, pa_line = (nearest_price(prices_a, float(la)) if la is not None else (None, None))
-        mph = ml_ref_prices.get("home") if ml_ref_prices else None
-        mpa = ml_ref_prices.get("away") if ml_ref_prices else None
-
-        # Log even if EV not available, but keep concise
-        logger.info(
-            "%s @ %s - %s | HR: H %s(%s) A %s(%s) | P: H %s(%s) A %s(%s)%s",
-            abbr(g.get("away","")), abbr(g.get("home","")), g.get("start_utc"),
-            oh, (f"{lh:+.1f}" if lh is not None else "-"),
-            oa, (f"{la:+.1f}" if la is not None else "-"),
-            (ph if ph is not None else "-"), (f"{ph_line:+.1f}" if ph_line is not None else "-"),
-            (pa if pa is not None else "-"), (f"{pa_line:+.1f}" if pa_line is not None else "-"),
-            (" | EV " + " ".join(filter(None,[f"H {ev_h*100:+.1f}%" if ev_h is not None else None, f"A {ev_a*100:+.1f}%" if ev_a is not None else None]))) if (ev_h is not None or ev_a is not None) else "",
-        )
-        if mlh is not None or mla is not None:
-            logger.info(
-                "%s @ %s - %s | HR ML: H %s A %s | P ML: H %s A %s%s",
-                abbr(g.get("away","")), abbr(g.get("home","")), g.get("start_utc"),
-                mlh if mlh is not None else "-", mla if mla is not None else "-",
-                mph if mph is not None else "-", mpa if mpa is not None else "-",
-                (" | EV " + " ".join(filter(None,[f"H {ev_mlh*100:+.1f}%" if ev_mlh is not None else None, f"A {ev_mla*100:+.1f}%" if ev_mla is not None else None]))) if (ev_mlh is not None or ev_mla is not None) else "",
-            )
-        if skip_parts:
-            logger.debug(
-                "EV unavailable (no nearby Pinnacle alt lines <= %.2f): %s @ %s — %s",
-                MAX_INTERP_GAP,
-                abbr(g.get("away","")),
-                abbr(g.get("home","")),
-                ", ".join(skip_parts),
-            )
-    if not games:
-        logger.warning("No Pinnacle reference odds matched upcoming games")
-        push(TITLE + " - Error", ["No Pinnacle odds found for upcoming games; aborting."])
-        return
-    alerts=[]
-    for g in games:
-        rid=g["game_id"]; pr=ref.get(rid)
-        if not pr: continue
-        fav_ladder = (pr or {}).get("fav_ladder", {})
-        # ----- Spreads -----
-        evals=[]
-        for side in ("home","away"):
-            odds=g.get(f"odds_{side}")
-            line=g.get(f"line_{side}")
-            if odds is None or line is None:
-                continue
-            if not fav_ladder:
-                continue
-            mp = _spread_probs(pr, float(line))
-            if mp is None:
-                continue
-            p_win, p_push, _, meta = mp
-            ev=expected_value_per_dollar(p_win, odds, p_push)
-            k=kelly_fraction(p_win, odds, p_push)
-            stake=round(BANKROLL*clamp(KELLY_FRAC*max(0,k),0.0,MAX_UNIT),2)
-            thr = _spread_edge_threshold(meta, line)
-            evals.append((ev,side,odds,p_win,k,stake,line,p_push,thr))
-        if evals:
-            ev,side,odds,p_true,k,stake,line,p_push,thr=max(evals,key=lambda x:x[0])
-            if ev>=thr and stake>=1.0:
-                team=g["home"] if side=="home" else g["away"]
-                pick=f"{team} {line:+.1f}"
-                p_be = break_even_prob(odds, p_push)
-                ref_odds = ((pr.get("prices") or {}).get(side) or {}).get(float(line))
-                a={"game_id":rid,"market":"SPREAD","pick":pick,"odds":odds,
-                   "p_true":p_true,"p_be":p_be,"p_push":p_push,
-                   "edge":ev,"kelly":k,"stake":stake,
-                   "threshold":thr,
-                   "side":side,"line":float(line),"ref_odds":ref_odds,
-                   "event":f"{g['away']} @ {g['home']}","start":g["start_utc"]}
-                alerts.append(a)
-        # ----- Moneylines -----
-        ml = (pr or {}).get("ml", {})
-        ml_evals=[]
-        for side in ("home","away"):
-            odds = g.get(f"ml_{side}")
-            p_true = ml.get(side)
-            if odds is None or p_true is None:
-                continue
-            ev = expected_value_per_dollar(p_true, odds, 0.0)
-            k = kelly_fraction(p_true, odds, 0.0)
-            stake = round(BANKROLL*clamp(KELLY_FRAC*max(0,k),0.0,MAX_UNIT),2)
-            ml_evals.append((ev, side, odds, p_true, k, stake))
-        if ml_evals:
-            ev, side, odds, p_true, k, stake = max(ml_evals, key=lambda x:x[0])
-            thr_ml = _ml_edge_threshold(odds)
-            if ev >= thr_ml and stake >= 1.0:
-                team = g["home"] if side == "home" else g["away"]
-                pick = f"{team} ML"
-                p_be = break_even_prob(odds, 0.0)
-                a={"game_id":rid,"market":"ML","pick":pick,"odds":odds,
-                   "p_true":p_true,"p_be":p_be,"p_push":0.0,
-                   "edge":ev,"kelly":k,"stake":stake,
-                   "threshold":thr_ml,
-                   "side":side,"line":None,"ref_odds":(ml.get("prices") or {}).get(side),
-                   "event":f"{g['away']} @ {g['home']}","start":g["start_utc"]}
-                alerts.append(a)
-
+        cands = _candidates(g, ref[g["game_id"]], sport)
+        _log_game(g, cands)
+        if _unpriced_lines(g, cands):
+            unpriced.add(g["game_id"])
+        candidates.extend(cands)
+        alerts.extend(_best_per_market(cands))
     alerts = [a for a in alerts if _passes_threshold(a)]
+
+    if EVENT_MARKETS:
+        alerted = {(a["game_id"], a["market"]) for a in alerts}
+        alerts.extend(_scan_event_markets(sport, events, games, alerted, unpriced, max_age_s))
 
     forced = False
     if not alerts and TEST_FORCE_OPPS:
         logger.info("Test mode: forcing %d opportunity/ies for notification", TEST_FORCE_COUNT)
-        candidates=[]
-        for g in games:
-            rid = g["game_id"]; pr = ref.get(rid)
-            if not pr:
-                continue
-            fav_ladder = (pr or {}).get("fav_ladder", {})
-            evals=[]
-            for side in ("home","away"):
-                odds = g.get(f"odds_{side}")
-                line = g.get(f"line_{side}")
-                if odds is None or line is None:
-                    continue
-                if not fav_ladder:
-                    continue
-                mp = _spread_probs(pr, float(line))
-                if mp is None:
-                    continue
-                p_win, p_push, _, _meta = mp
-                ev = expected_value_per_dollar(p_win, odds, p_push)
-                k = kelly_fraction(p_win, odds, p_push)
-                stake = round(BANKROLL*clamp(KELLY_FRAC*max(0,k),0.0,MAX_UNIT),2)
-                # Ensure we have a visible stake in test mode
-                stake = max(1.0, stake)
-                p_be = break_even_prob(odds, p_push)
-                candidates.append({
-                    "game_id": rid,
-                    "market": "SPREAD",
-                    "pick": f"{g['home'] if side=='home' else g['away']} {line:+.1f}",
-                    "odds": odds,
-                    "p_true": p_win,
-                    "p_be": p_be,
-                    "p_push": p_push,
-                    "edge": ev,
-                    "kelly": k,
-                    "stake": stake,
-                    "event": f"{g['away']} @ {g['home']}",
-                    "start": g["start_utc"],
-                })
-            ml = (pr or {}).get("ml", {})
-            for side in ("home","away"):
-                odds = g.get(f"ml_{side}")
-                p_true = ml.get(side)
-                if odds is None or p_true is None:
-                    continue
-                ev = expected_value_per_dollar(p_true, odds, 0.0)
-                k = kelly_fraction(p_true, odds, 0.0)
-                stake = round(BANKROLL*clamp(KELLY_FRAC*max(0,k),0.0,MAX_UNIT),2)
-                stake = max(1.0, stake)
-                p_be = break_even_prob(odds, 0.0)
-                candidates.append({
-                    "game_id": rid,
-                    "market": "ML",
-                    "pick": f"{g['home'] if side=='home' else g['away']} ML",
-                    "odds": odds,
-                    "p_true": p_true,
-                    "p_be": p_be,
-                    "p_push": 0.0,
-                    "edge": ev,
-                    "kelly": k,
-                    "stake": stake,
-                    "event": f"{g['away']} @ {g['home']}",
-                    "start": g["start_utc"],
-                })
-        candidates.sort(key=lambda a:a["edge"], reverse=True)
-        alerts = candidates[:max(0, TEST_FORCE_COUNT)]
+        # Ensure we have a visible stake in test mode
+        forced_cands = [dict(c, stake=max(1.0, c["stake"])) for c in candidates]
+        forced_cands.sort(key=lambda a: a["edge"], reverse=True)
+        alerts = forced_cands[:max(0, TEST_FORCE_COUNT)]
         forced = True
 
     if not alerts:
@@ -622,9 +615,9 @@ def run_once():
         # If invoked in RUN_ONCE mode, also post a concise empty message to Discord
         run_once_flag = os.getenv("RUN_ONCE", "").strip() not in ("", "0", "false", "False")
         if test_notify:
-            push(TITLE + " - Test", ["No +EV opportunities found above threshold."])
+            push(title + " - Test", ["No +EV opportunities found above threshold."])
         elif run_once_flag:
-            push(TITLE, ["No +EV opportunities found above threshold."])
+            push(title, ["No +EV opportunities found above threshold."])
         return
     alerts.sort(key=lambda a:a["edge"], reverse=True)
     lines=[]
@@ -638,7 +631,6 @@ def run_once():
             return iso_utc
 
     sent = 0
-    MAX_NOTIFICATIONS = 5
     for a in alerts:
         if sent >= MAX_NOTIFICATIONS:
             break
@@ -659,7 +651,8 @@ def run_once():
         # Ensure American odds include a '+' sign for positive values
         pick_line = f"* Pick: {a['pick']} at {a['odds']:+d}"
         stake_line = f"* Stake: ${a['stake']:.2f}"
-        lines.append(f"\n{title_line}\n{pick_line}\n{stake_line}")
+        note_line = f"\n* {a['note']}" if a.get("note") else ""
+        lines.append(f"\n{title_line}\n{pick_line}\n{stake_line}{note_line}")
         sent += 1
 
     if not lines:
@@ -667,7 +660,7 @@ def run_once():
         return
 
     logger.info("Pushing %d alert(s) to Discord%s", len(lines), " (test)" if forced else "")
-    push(TITLE + (" - Test" if forced else ""), lines)
+    push(title + (" - Test" if forced else ""), lines)
 
 def _alloc_times(start: str, end: str, count: int) -> list[str]:
     from datetime import datetime as _dt
@@ -689,23 +682,20 @@ def _alloc_times(start: str, end: str, count: int) -> list[str]:
 
 def _schedule_at(day: str, times: list[str], tag: str):
     for t in times:
-        getattr(schedule.every(), day).at(t).do(_scheduled_job, tag).tag(tag)
+        getattr(schedule.every(), day).at(t).do(_scheduled_job, tag, NFL).tag("poll", tag)
 
-def _scheduled_job(tag: str):
-    global _SKIP_NEXT
-    if _SKIP_NEXT:
+def _scheduled_job(tag: str, sport: str = NFL):
+    if _SKIP_NEXT.get(sport):
         logger.info("Skipping poll (banked) — tag=%s", tag)
-        _SKIP_NEXT = False
+        _SKIP_NEXT[sport] = False
         return
-    run_once()
+    run_once(sport)
 
-def schedule_jobs():
+def _schedule_nfl():
     use_opt = os.getenv("USE_OPT_SCHEDULE", "1").strip() not in ("", "0", "false", "False")
-    schedule.every().day.at(GRADE_RUN_TIME).do(grade_results).tag("grade")
     if not use_opt:
-        schedule.every().sunday.at(SUNDAY_RUN_TIME).do(run_once).tag("sun")
-        schedule.every().day.at(WEEKDAY_RUN_TIME).do(run_once).tag("wk")
-        run_once()
+        schedule.every().sunday.at(SUNDAY_RUN_TIME).do(run_once, NFL).tag("poll", "sun")
+        schedule.every().day.at(WEEKDAY_RUN_TIME).do(run_once, NFL).tag("poll", "wk")
         return
 
     # Scale down in 5-Sunday months (~20%)
@@ -744,14 +734,45 @@ def schedule_jobs():
     # Saturday limits rise
     _schedule_at("saturday", _alloc_times("18:00", "23:30", sc(2)), "sat_limits")
 
-    logger.info("Optimized poll schedule installed (scale=%.2f). First run firing now.", scale)
-    run_once()
+    logger.info("Optimized NFL poll schedule installed (scale=%.2f).", scale)
+
+
+def estimate_monthly_credits() -> float:
+    """Worst-case Odds API credits per month for the installed poll schedule."""
+
+    per_poll = len(MARKETS) + (max(0, EVENT_SCAN_MAX) * len(EVENT_MARKETS) if EVENT_MARKETS else 0)
+    polls_per_week = sum(1 if job.start_day else 7 for job in schedule.get_jobs("poll"))
+    return polls_per_week * per_poll * 30.4 / 7.0
+
+
+def schedule_jobs():
+    schedule.every().day.at(GRADE_RUN_TIME).do(grade_results).tag("grade")
+    for sport in SPORTS:
+        if sport == NFL:
+            _schedule_nfl()
+            continue
+        # Other sports play most days: poll each day at fixed times.
+        for t in DAILY_POLL_TIMES:
+            schedule.every().day.at(t).do(_scheduled_job, f"{sport}@{t}", sport).tag("poll", sport)
+        logger.info("%s polls daily at %s", sport_label(sport), ", ".join(DAILY_POLL_TIMES))
+
+    credits = estimate_monthly_credits()
+    over = credits > MONTHLY_CREDITS
+    (logger.warning if over else logger.info)(
+        "Estimated Odds API use: up to ~%.0f credits/month for polls (MONTHLY_CREDITS=%d)%s",
+        credits, MONTHLY_CREDITS,
+        " — over budget: reduce SPORTS, DAILY_POLL_TIMES, MARKETS or EVENT_MARKETS" if over else "",
+    )
+    logger.info("Schedule installed. First run firing now.")
+    for sport in SPORTS:
+        run_once(sport)
     # TODO(one-shot): Consider skipping immediate run when in strict schedule-only mode
 
 if __name__=="__main__":
     # Simple startup: run once or start scheduler (no Discord listener)
     if os.getenv("RUN_ONCE", "").strip() not in ("", "0", "false", "False"):
-        run_once()
+        for _sport in SPORTS:
+            run_once(_sport)
     else:
         schedule_jobs()
         while True:

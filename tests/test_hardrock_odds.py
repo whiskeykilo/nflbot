@@ -74,6 +74,9 @@ def test_parse_hr_games_parses_response_and_skips_past_games():
             "line_away": 2.5,
             "ml_home": -130,
             "ml_away": 120,
+            "total": None,
+            "odds_over": None,
+            "odds_under": None,
         }
     ]
 
@@ -107,3 +110,16 @@ def test_parse_hr_games_drops_stale_quotes():
     # Age check off: the old quote is used.
     game = parse_hr_games([stale], now=NOW, max_quote_age_s=0)[0]
     assert game["ml_home"] == -130
+
+
+def test_parse_hr_games_reads_totals():
+    book = _book("hardrockbet")
+    book["markets"].append({
+        "key": "totals",
+        "outcomes": [
+            {"name": "Over", "price": -112, "point": 44.5},
+            {"name": "Under", "price": -108, "point": 44.5},
+        ],
+    })
+    game = parse_hr_games([_event([book])], now=NOW)[0]
+    assert (game["total"], game["odds_over"], game["odds_under"]) == (44.5, -112, -108)

@@ -47,6 +47,9 @@ def map_hr_to_probs(
     side: 'home' or 'away' is not used directly; favorite/dog is inferred from s_hr.
     s_hr: HR spread for the selected side (negative = favorite, positive = dog).
     ladder: favorite ladder mapping fav spreads (negative) to p_fav_cover.
+
+    Totals use the same mapping: key the ladder by the negative total with the
+    Over probability, then price Over as line -T and Under as line +T.
     """
     # Determine favorite/dog by line sign for this side
     if s_hr is None:
@@ -81,7 +84,16 @@ def map_hr_to_probs(
     r_lo = p_fav_half(s_lo, ladder, max_gap)
     r_hi = p_fav_half(s_hi, ladder, max_gap)
     if r_lo is None or r_hi is None:
-        return None
+        # No half-point rungs, but the reference quotes this same whole line.
+        # A two-way price at a whole line is the win probability given no
+        # push, so the sign of the edge is exact. The push probability is
+        # unknown and set to 0: the caller raises the EV threshold for whole
+        # lines.
+        p_fav = ladder.get(float(-n))
+        if p_fav is None:
+            return None
+        p_win = p_fav if s_hr < 0 else 1.0 - p_fav
+        return p_win, 0.0, 1.0 - p_win, meta
     p_lo, interp_lo = r_lo
     p_hi, interp_hi = r_hi
     meta["interpolated"] = meta["interpolated"] or bool(interp_lo or interp_hi)
