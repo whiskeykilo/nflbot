@@ -3,7 +3,7 @@ from typing import List, Dict
 from datetime import datetime, timezone, timedelta
 from app.adapters.odds_api import (
     fetch_odds_events, fetch_event_odds, fetch_scores, board_signature, save_snapshot,
-    sport_label, HR_KEYS, REF_KEY, NFL,
+    install_log_redaction, sport_label, HR_KEYS, REF_KEY, NFL,
 )
 from app.adapters.hardrock_odds import parse_hr_games
 from app.adapters.reference_probs import reference_probs_from_events
@@ -20,6 +20,7 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+install_log_redaction()  # the API key is a URL parameter: keep it out of the logs
 logger = logging.getLogger(__name__)
 # Per-sport state for change detection ("banking" a poll).
 _LAST_SIG: Dict[str, str] = {}

@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+- Security: the Odds API key is removed from error messages, retry warnings and tracebacks in the logs.
 - Docker image defaults: alternate spreads on (`EVENT_MARKETS=alternate_spreads`, `EVENT_SCAN_MAX=1`), totals off in the main poll (`MARKETS=h2h,spreads`). Worst case stays at 3 credits per poll.
 - Totals: price Hard Rock Over/Under against Pinnacle (`MARKETS`, 3 credits per poll by default).
 - Whole-number lines: price a spread or total when Pinnacle quotes the same whole line.

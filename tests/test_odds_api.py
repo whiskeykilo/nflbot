@@ -105,3 +105,39 @@ def test_board_signature_changes_when_either_book_moves():
     assert base == odds_api.board_signature(events(-110, -105))
     assert base != odds_api.board_signature(events(-115, -105))
     assert base != odds_api.board_signature(events(-110, -120))  # Pinnacle moved, Hard Rock did not
+
+
+def test_api_key_is_redacted_from_errors_and_logs(monkeypatch):
+    import io
+    import logging
+
+    monkeypatch.setenv("THEODDSAPI", "SECRETKEY123")
+    url = "/v4/sports/x/odds?regions=us&apiKey=SECRETKEY123"
+    assert odds_api.redact(f"Max retries exceeded with url: {url}") == (
+        "Max retries exceeded with url: /v4/sports/x/odds?regions=us&apiKey=***")
+    assert odds_api.redact("apiKey=OTHERKEY&x=1") == "apiKey=***&x=1"  # also without the env var
+
+    # A connection error carries the URL; the raised message must not.
+    session = DummySession(_mock_response({}))
+    session.get = Mock(side_effect=requests.ConnectionError(f"Max retries exceeded with url: {url}"))
+    with patch("app.adapters.odds_api._build_retry_session", return_value=session):
+        with pytest.raises(RuntimeError) as err:
+            odds_api.fetch_odds_events()
+    assert "SECRETKEY123" not in str(err.value) and "apiKey=***" in str(err.value)
+
+    # The log filter cleans messages, arguments and tracebacks (the chained error has the URL).
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(odds_api.RedactKeyFilter())
+    log = logging.getLogger("redaction-test")
+    log.addHandler(handler)
+    log.propagate = False
+    try:
+        log.warning("Retrying after connection broken: %s", url)
+        try:
+            raise err.value
+        except RuntimeError:
+            log.exception("Failed to fetch odds: %s", url)
+    finally:
+        log.removeHandler(handler)
+    assert "SECRETKEY123" not in stream.getvalue() and "ConnectionError" in stream.getvalue()

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
@@ -59,6 +60,38 @@ def _odds_params(markets, bookmakers) -> Dict[str, str]:
     }
 
 _QUOTA_WORDS = ("no_active_plan", "insufficient", "quota", "rate limit")
+
+
+def redact(text: object) -> str:
+    """Remove the API key from text. The key is a query parameter, so request
+    errors and retry warnings carry it in the URL."""
+    out = str(text)
+    key = os.getenv("THEODDSAPI")
+    if key:
+        out = out.replace(key, "***")
+    return re.sub(r"(apiKey=)[^&\s'\")]+", r"\1***", out)
+
+
+class RedactKeyFilter(logging.Filter):
+    """Logging filter that keeps the API key out of messages and tracebacks."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            record.msg, record.args = redact(record.getMessage()), ()
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            if record.exc_text:
+                record.exc_text = redact(record.exc_text)
+        except Exception:
+            pass
+        return True
+
+
+def install_log_redaction() -> None:
+    """Attach the redaction filter to every root log handler."""
+    for handler in logging.getLogger().handlers:
+        if not any(isinstance(f, RedactKeyFilter) for f in handler.filters):
+            handler.addFilter(RedactKeyFilter())
 
 
 def _build_retry_session() -> requests.Session:
@@ -135,7 +168,7 @@ def _get(url: str, params: Dict[str, str], what: str, timeout: Tuple[float, floa
     except requests.RequestException as exc:
         if any(k in str(exc).lower() for k in _QUOTA_WORDS):
             raise OddsApiQuotaError("The Odds API quota/rate limit hit") from exc
-        raise RuntimeError(f"Error fetching {what}: {exc}") from exc
+        raise RuntimeError(redact(f"Error fetching {what}: {exc}")) from exc
 
     cost = _header(resp, "x-requests-last")
     remaining = _header(resp, "x-requests-remaining")
