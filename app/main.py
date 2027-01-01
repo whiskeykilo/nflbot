@@ -1,11 +1,14 @@
 import os, time, schedule, logging, requests
 from typing import List, Dict
 from datetime import datetime, timezone, timedelta
-from app.adapters.hardrock_odds import fetch_hr_nfl_moneylines
-from app.adapters.reference_probs import reference_probs_for
+from app.adapters.odds_api import fetch_odds_events, fetch_scores, board_signature
+from app.adapters.hardrock_odds import parse_hr_games
+from app.adapters.reference_probs import reference_probs_from_events
 from app.core.errors import OddsApiQuotaError
-from app.core.ev import expected_value_per_dollar, kelly_fraction, break_even_prob
+from app.core.ev import expected_value_per_dollar, kelly_fraction, break_even_prob, payout_multiple
+from app.core.grade import final_scores, grade_signal
 from app.core.spreads import map_hr_to_probs as map_probs
+from app.core import store
 from app.core.store import save_signal
 from app.core.notify import push
 
@@ -35,6 +38,12 @@ MAX_DAYS_AHEAD  = int(os.getenv("MAX_DAYS_AHEAD", "7"))
 TEST_FORCE_OPPS = os.getenv("TEST_FORCE_OPPS", "").strip() not in ("", "0", "false", "False")
 TEST_FORCE_COUNT = int(os.getenv("TEST_FORCE_COUNT", "3"))
 MAX_INTERP_GAP  = float(os.getenv("MAX_INTERP_GAP", "1.0"))
+# Ignore quotes whose last_update is older than this many minutes (0 disables).
+MAX_QUOTE_AGE_MIN = float(os.getenv("MAX_QUOTE_AGE_MIN", "20"))
+# Moneyline edge must survive this much error in the fair win probability.
+ML_PROB_MARGIN  = float(os.getenv("ML_PROB_MARGIN", "0.01"))
+# Local time of the daily results check (calls the scores API only if needed).
+GRADE_RUN_TIME  = os.getenv("GRADE_RUN_TIME", "10:00")
 TITLE      = "NFL +EV Signals on Hard Rock Bet"
 
 BASE_SPREAD_EDGE = max(MIN_EDGE, 0.03)
@@ -64,6 +73,156 @@ def _spread_edge_threshold(meta: Dict[str, bool] | None, line: float | int | Non
     if meta.get("interpolated") and near_key:
         thr = max(thr, 0.04)
     return thr
+
+
+def _ml_edge_threshold(odds: int | None) -> float:
+    """Return the minimum EV required for a moneyline opportunity.
+
+    An error of ``ML_PROB_MARGIN`` in the fair probability changes EV by that
+    margin times the decimal odds, so longer odds need a larger edge.
+    """
+
+    thr = BASE_ML_EDGE
+    if odds is None:
+        return thr
+    return max(thr, ML_PROB_MARGIN * (payout_multiple(int(odds)) + 1.0))
+
+
+def _spread_probs(pr: Dict | None, line: float):
+    """Map a Hard Rock spread to conservative (p_win, p_push, p_lose, meta).
+
+    The favorite side uses the low favorite ladder. The underdog side uses the
+    high one, which gives the low underdog probability.
+    """
+
+    pr = pr or {}
+    ladder = pr.get("fav_ladder") or {}
+    if line > 0:
+        ladder = pr.get("fav_ladder_hi") or ladder
+    if not ladder:
+        return None
+    return map_probs("", float(line), ladder, MAX_INTERP_GAP)
+
+
+def _utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _update_closing(ref: Dict[str, Dict]) -> None:
+    """Snapshot the Pinnacle fair price for every open signal.
+
+    Runs on each poll before new alerts are saved. The last snapshot before
+    kickoff is the closing line. CLV is the EV of the alerted price against
+    that closing fair probability.
+    """
+
+    try:
+        signals = store.open_signals(_utc_iso(datetime.now(timezone.utc)))
+    except Exception:
+        logger.exception("Could not read open signals for closing-line update")
+        return
+    updated = 0
+    for sig in signals:
+        try:
+            updated += _snapshot_close(sig, ref.get(sig["game_id"]))
+        except Exception:
+            logger.exception("Closing-line update failed for signal %s", sig.get("id"))
+    if updated:
+        logger.info("Updated closing-line snapshot for %d open signal(s)", updated)
+
+
+def _snapshot_close(sig: Dict, pr: Dict | None) -> int:
+    """Store the current Pinnacle price for one open signal. Returns 1 if stored."""
+
+    side = sig["side"]
+    if not pr or side not in ("home", "away"):
+        return 0
+    p = line = ref_odds = clv = None
+    if sig["market"] == "ML":
+        ml = pr.get("ml") or {}
+        p = ml.get(side)
+        ref_odds = (ml.get("prices") or {}).get(side)
+        if p is not None:
+            clv = expected_value_per_dollar(p, sig["odds"], 0.0)
+    elif sig["line"] is not None:
+        prices = (pr.get("prices") or {}).get(side) or {}
+        if prices:
+            line = min(prices, key=lambda x: abs(x - sig["line"]))
+            ref_odds = prices[line]
+        mp = _spread_probs(pr, float(sig["line"]))
+        if mp is not None:
+            p, p_push = mp[0], mp[1]
+            clv = expected_value_per_dollar(p, sig["odds"], p_push)
+    if p is None and line is None:
+        return 0
+    store.set_close(sig["id"], p, line, ref_odds, clv)
+    return 1
+
+
+def _kpi_lines() -> List[str]:
+    """Ledger totals for Discord: CLV and paper results."""
+
+    total = store.summary()[-1]
+    lines = [f"Signals: {total['signals']}"]
+    if total["with_close"]:
+        lines.append(
+            f"CLV: {total['avg_clv']*100:+.2f}% average, "
+            f"{total['beat_close']*100:.0f}% beat the close ({total['with_close']} with a close)"
+        )
+    if total["graded"]:
+        roi = (total["pnl"] / total["staked"] * 100) if total["staked"] else 0.0
+        lines.append(
+            f"Paper record: {total['wins']}-{total['losses']}-{total['pushes']}, "
+f"PnL {'-' if total['pnl'] < 0 else '+'}${abs(total['pnl']):.2f} (ROI {roi:+.1f}%)"
+        )
+    return lines
+
+
+def grade_results() -> None:
+    """Grade signals for finished games and post a short recap to Discord.
+
+    The scores call costs 2 credits. It is made only when a signal is waiting
+    for a result and its game started 4 hours to 3 days ago (the scores API
+    returns completed games for 3 days).
+    """
+
+    now = datetime.now(timezone.utc)
+    try:
+        pending = store.ungraded_signals(_utc_iso(now - timedelta(days=3)), _utc_iso(now - timedelta(hours=4)))
+    except Exception:
+        logger.exception("Could not read ungraded signals")
+        return
+    if not pending:
+        logger.info("No signals waiting for results; skipping scores call")
+        return
+    try:
+        events = fetch_scores(days_from=3)
+    except OddsApiQuotaError as qe:
+        logger.error("Odds API quota/rate limit encountered fetching scores: %s", qe)
+        return
+    except Exception:
+        logger.exception("Failed to fetch scores")
+        return
+    scores = {e.get("id"): final_scores(e) for e in events}
+    tally = {"W": 0, "L": 0, "P": 0}
+    for sig in pending:
+        score = scores.get(sig["game_id"])
+        if not score:
+            continue
+        try:
+            result, pnl = grade_signal(sig, *score)
+            store.set_result(sig["id"], result, pnl)
+        except Exception:
+            logger.exception("Could not grade signal %s", sig.get("id"))
+            continue
+        tally[result] += 1
+    graded = sum(tally.values())
+    logger.info("Graded %d of %d pending signal(s)", graded, len(pending))
+    if graded:
+        push(
+            TITLE + " - Results",
+            [f"Graded {graded} signal(s): {tally['W']}-{tally['L']}-{tally['P']} (W-L-P)"] + _kpi_lines(),
+        )
 
 
 def _passes_threshold(alert: Dict[str, object]) -> bool:
@@ -149,47 +308,42 @@ def _extract_ref_prob_reason(exc: Exception) -> str | None:
 
 def run_once():
     _reset_quota_notice()
+    # One call returns Hard Rock and Pinnacle together (same cost as one book).
     try:
-        games = fetch_hr_nfl_moneylines(days_from=MAX_DAYS_AHEAD)
+        events = fetch_odds_events()
     except OddsApiQuotaError as qe:
-        logger.error("Odds API quota/rate limit encountered fetching Hard Rock: %s", qe)
+        logger.error("Odds API quota/rate limit encountered fetching odds: %s", qe)
         _notify_quota_once()
         return
-    except Exception:
-        logger.exception("Failed to fetch Hard Rock NFL odds")
-        push(TITLE + " - Error", ["Failed to fetch Hard Rock NFL odds; aborting."])
+    except Exception as exc:
+        logger.exception("Failed to fetch odds: %s", exc)
+        reason = _extract_ref_prob_reason(exc)
+        message = "Failed to fetch Hard Rock and Pinnacle odds; aborting."
+        if reason:
+            message = f"Failed to fetch Hard Rock and Pinnacle odds ({reason}); aborting."
+        push(TITLE + " - Error", [message])
         return
+    max_age_s = MAX_QUOTE_AGE_MIN * 60.0
+    games = parse_hr_games(events, days_from=MAX_DAYS_AHEAD, max_quote_age_s=max_age_s)
     logger.info("Fetched %d upcoming games from Hard Rock (spreads & MLs)", len(games))
     if not games:
         logger.info("No upcoming Hard Rock NFL games found; skipping notifications.")
         return
     # Change detection: bank next poll if nothing moved
     global _LAST_SIG, _SKIP_NEXT
-    sig = _hr_signature(games)
+    sig = board_signature(events) + _hr_signature(games)
     if _LAST_SIG is not None and sig == _LAST_SIG:
         logger.debug("No movement since last sample; will skip next scheduled poll to bank budget")
         _SKIP_NEXT = True
     _LAST_SIG = sig
-    try:
-        ref   = reference_probs_for(games)
-    except OddsApiQuotaError as qe:
-        logger.error("Odds API quota/rate limit encountered fetching Pinnacle refs: %s", qe)
-        _notify_quota_once()
-        return
-    except Exception as exc:
-        logger.exception("Failed to fetch reference probabilities: %s", exc)
-        reason = _extract_ref_prob_reason(exc)
-        message = "Failed to fetch Pinnacle reference probabilities; aborting."
-        if reason:
-            message = f"Failed to fetch Pinnacle reference probabilities ({reason}); aborting."
-        push(TITLE + " - Error", [message])
-        return
+    ref = reference_probs_from_events(events, games, max_quote_age_s=max_age_s)
     # Only consider games that have Pinnacle reference probabilities
     games = [g for g in games if g["game_id"] in ref]
     logger.info("%d games matched to Pinnacle references", len(games))
     if not games:
         logger.info("No upcoming games matched Pinnacle references; skipping notifications.")
         return
+    _update_closing(ref)
     def _interp_prob(side_map: Dict[float, float], target: float) -> float | None:
         if target in side_map:
             return side_map[target]
@@ -262,14 +416,14 @@ def run_once():
         ev_mlh = ev_mla = None
         skip_parts = []
         if oh is not None and lh is not None and fav_ladder:
-            mp = map_probs("home", float(lh), fav_ladder, MAX_INTERP_GAP)
+            mp = _spread_probs(pr, float(lh))
             if mp is not None:
                 p_win, p_push, _, _meta = mp
                 ev_h = expected_value_per_dollar(p_win, oh, p_push)
             else:
                 skip_parts.append(f"H {float(lh):+0.1f}")
         if oa is not None and la is not None and fav_ladder:
-            mp = map_probs("away", float(la), fav_ladder, MAX_INTERP_GAP)
+            mp = _spread_probs(pr, float(la))
             if mp is not None:
                 p_win, p_push, _, _meta = mp
                 ev_a = expected_value_per_dollar(p_win, oa, p_push)
@@ -339,7 +493,7 @@ def run_once():
                 continue
             if not fav_ladder:
                 continue
-            mp = map_probs(side, float(line), fav_ladder, MAX_INTERP_GAP)
+            mp = _spread_probs(pr, float(line))
             if mp is None:
                 continue
             p_win, p_push, _, meta = mp
@@ -354,10 +508,12 @@ def run_once():
                 team=g["home"] if side=="home" else g["away"]
                 pick=f"{team} {line:+.1f}"
                 p_be = break_even_prob(odds, p_push)
+                ref_odds = ((pr.get("prices") or {}).get(side) or {}).get(float(line))
                 a={"game_id":rid,"market":"SPREAD","pick":pick,"odds":odds,
                    "p_true":p_true,"p_be":p_be,"p_push":p_push,
                    "edge":ev,"kelly":k,"stake":stake,
                    "threshold":thr,
+                   "side":side,"line":float(line),"ref_odds":ref_odds,
                    "event":f"{g['away']} @ {g['home']}","start":g["start_utc"]}
                 alerts.append(a)
         # ----- Moneylines -----
@@ -374,7 +530,7 @@ def run_once():
             ml_evals.append((ev, side, odds, p_true, k, stake))
         if ml_evals:
             ev, side, odds, p_true, k, stake = max(ml_evals, key=lambda x:x[0])
-            thr_ml = BASE_ML_EDGE
+            thr_ml = _ml_edge_threshold(odds)
             if ev >= thr_ml and stake >= 1.0:
                 team = g["home"] if side == "home" else g["away"]
                 pick = f"{team} ML"
@@ -383,6 +539,7 @@ def run_once():
                    "p_true":p_true,"p_be":p_be,"p_push":0.0,
                    "edge":ev,"kelly":k,"stake":stake,
                    "threshold":thr_ml,
+                   "side":side,"line":None,"ref_odds":(ml.get("prices") or {}).get(side),
                    "event":f"{g['away']} @ {g['home']}","start":g["start_utc"]}
                 alerts.append(a)
 
@@ -405,7 +562,7 @@ def run_once():
                     continue
                 if not fav_ladder:
                     continue
-                mp = map_probs(side, float(line), fav_ladder, MAX_INTERP_GAP)
+                mp = _spread_probs(pr, float(line))
                 if mp is None:
                     continue
                 p_win, p_push, _, _meta = mp
@@ -544,6 +701,7 @@ def _scheduled_job(tag: str):
 
 def schedule_jobs():
     use_opt = os.getenv("USE_OPT_SCHEDULE", "1").strip() not in ("", "0", "false", "False")
+    schedule.every().day.at(GRADE_RUN_TIME).do(grade_results).tag("grade")
     if not use_opt:
         schedule.every().sunday.at(SUNDAY_RUN_TIME).do(run_once).tag("sun")
         schedule.every().day.at(WEEKDAY_RUN_TIME).do(run_once).tag("wk")

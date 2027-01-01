@@ -1,23 +1,26 @@
 # NFLBot 🏈
 
-Scan Hard Rock NFL spreads against a sharp reference (Pinnacle), compute no‑vig probabilities at your exact line (with pushes), size via Kelly, and post concise +EV picks to Discord.
+Scan Hard Rock NFL spreads and moneylines against a sharp reference (Pinnacle), compute conservative no‑vig probabilities, size via Kelly, and post concise +EV picks to Discord. Then measure each pick against the closing line.
 
 ---
 
 ## Features
 
-- Markets: Hard Rock spreads (point handicaps) with American prices.
-- Reference: Pinnacle spreads with alternate lines (ATS). De‑vig each line to fair probabilities.
-- Mapping: Interpolate Pinnacle’s alt‑line ladder to Hard Rock’s exact spread; account for pushes on whole numbers.
-- EV: Expected value per $1 stake; dynamic EV threshold based on mapping risk.
+- Markets: Hard Rock spreads (point handicaps) and moneylines with American prices.
+- Reference: Pinnacle spreads and moneylines, fetched in the same API call as Hard Rock (2 credits per poll).
+- De‑vig: multiplicative, power and Shin methods. The bot uses the lowest fair probability for each side, so an edge must hold under every method. This removes the false underdog edges that a proportional de‑vig creates.
+- Stale quotes: a quote whose `last_update` is older than `MAX_QUOTE_AGE_MIN` is ignored.
+- Mapping: Price Hard Rock’s spread from Pinnacle’s line when the lines match (or can be interpolated); account for pushes on whole numbers.
+- EV: Expected value per $1 stake; the EV threshold rises with mapping risk and with long moneyline odds.
 - Sizing: Kelly fraction with push probability; cap by `MAX_UNIT`.
 - Persistence: Signals saved to SQLite (`/data/bets.sqlite`).
+- Tracking: closing line value (CLV) and paper win/loss for every signal; see [Tracking](#tracking-clv-and-results).
 - Scheduling: Optimized in‑app schedule to fit monthly poll budget; no host cron needed.
 - Notifications: Discord webhook with readable, compact format.
 
 ## Scheduling
 
-By default the bot installs an optimized weekly schedule (~124 polls/month) focused on the highest‑signal windows while staying within a tighter credit budget:
+By default the bot installs an optimized weekly schedule (~124 polls/month) focused on the highest‑signal windows. Each poll is one API call for both books and costs 2 credits (~250 credits/month). The bot logs the real cost of every call (`cost=… credits, remaining=…`) from the API response headers.
 
 - Sunday 1pm slate: Inactives 11:30–11:45 (4 polls), final 12:30–12:59 (6)
 - Sunday 4:25pm slate: Inactives 14:55–15:10 (3), final 16:05–16:25 (2)
@@ -29,7 +32,8 @@ By default the bot installs an optimized weekly schedule (~124 polls/month) focu
 Behavior:
 
 - Five‑Sunday months: buckets scale ~20% down automatically.
-- Banking: if the Hard Rock board hasn’t moved since the last sample, skip the next scheduled poll to preserve budget.
+- Banking: if neither the Hard Rock board nor the Pinnacle board has moved since the last sample, skip the next scheduled poll to preserve budget.
+- Results: a daily check at `GRADE_RUN_TIME` grades finished games. It calls the scores API (2 credits) only when a signal waits for a result.
 
 Controls:
 
@@ -73,7 +77,7 @@ export DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/..."
 
 ### 3. Configure The Odds API (required for alerts)
 
-Set `THEODDSAPI` with your API key. The bot fetches Pinnacle spreads (with alt lines) and removes vig to compute fair probabilities. If this fetch fails or quota is exhausted, the run exits early (optionally sends a “Quota” notice to Discord) and will resume on the next scheduled poll.
+Set `THEODDSAPI` with your API key. The bot fetches Hard Rock and Pinnacle prices in one call and removes vig from the Pinnacle prices to compute fair probabilities. If this fetch fails or quota is exhausted, the run exits early (optionally sends a “Quota” notice to Discord) and will resume on the next scheduled poll.
 
 ```bash
 export THEODDSAPI="<your_api_key>"
@@ -109,6 +113,10 @@ cron or compose setup. Logs print to stdout.
 - `KELLY_FRACTION`: Fractional Kelly to apply (default `0.5`).
 - `MAX_UNIT`: Max stake as fraction of bankroll (default `0.02`).
 - `MAX_INTERP_GAP`: Max points away for interpolation (default `1.0`).
+- `MAX_QUOTE_AGE_MIN`: Ignore quotes older than this many minutes (default `20`; `0` disables the check).
+- `ML_PROB_MARGIN`: Moneyline EV must exceed this probability margin times the decimal odds (default `0.01`: +300 needs 4%, +500 needs 6%).
+- `GRADE_RUN_TIME`: Time of the daily results check in `HH:MM` (default `10:00`).
+- `DB_PATH`: SQLite ledger path (default `/data/bets.sqlite`).
 - `USE_OPT_SCHEDULE`: Enable optimized weekly schedule (default `1`).
 - `WEEKDAY_RUN_TIME` / `SUNDAY_RUN_TIME`: Legacy schedule times in `HH:MM`.
 - `THEODDSAPI`: API key for Pinnacle reference prices.
@@ -118,6 +126,27 @@ Notes:
 
 - Dynamic EV thresholding raises the bar to ~3.5–4.0% in riskier mappings (whole numbers or interpolations near 3/7).
 - Signals are de‑duplicated in SQLite via a unique key.
+
+---
+
+## Tracking: CLV and results
+
+Win/loss needs hundreds of bets to show an edge. Closing line value (CLV) shows it much sooner: a pick has positive CLV if the alerted Hard Rock price is still +EV against Pinnacle’s last price before kickoff.
+
+- On every poll, the bot stores the current Pinnacle fair price for each open signal. The last snapshot before kickoff is the close.
+- CLV = EV of the alerted price against the closing fair probability. It uses the same conservative de‑vig as the alert.
+- A signal from the last poll before kickoff gets no CLV, because a close must come from a later poll.
+- A spread gets a CLV only if Pinnacle’s closing line can price the alerted line. If not, only the closing line is stored (`close_line`).
+- After games finish, the bot grades each signal (W/L/P) at the recommended stake and posts a recap to Discord. These are paper results: the bot does not know which bets you placed. A tied moneyline counts as a push.
+
+Print the report:
+
+```bash
+docker exec nflbot python -m app.report          # KPIs per market
+docker exec nflbot python -m app.report --grade  # fetch final scores first
+```
+
+How to read it: if the average CLV is positive over 50+ signals, the bot finds real value. If it is at or below zero, the alerts are noise, whatever the win/loss record says.
 
 SQLite ledger is written to `/data/bets.sqlite`. Mount `/data` to persist.
 

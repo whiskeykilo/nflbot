@@ -36,3 +36,19 @@ def test_moneyline_threshold_uses_three_percent_floor():
     assert not main._passes_threshold(alert)
     alert["edge"] = 0.031
     assert main._passes_threshold(alert)
+
+
+def test_moneyline_threshold_rises_with_long_odds():
+    # 1 point of probability error x decimal odds.
+    assert main._ml_edge_threshold(-150) == pytest.approx(0.03)
+    assert main._ml_edge_threshold(200) == pytest.approx(0.03)
+    assert main._ml_edge_threshold(300) == pytest.approx(0.04)
+    assert main._ml_edge_threshold(500) == pytest.approx(0.06)
+    assert main._ml_edge_threshold(None) == pytest.approx(0.03)
+
+
+def test_spread_probs_use_the_conservative_ladder_for_each_side():
+    pr = {"fav_ladder": {-2.5: 0.53}, "fav_ladder_hi": {-2.5: 0.54}}
+    assert main._spread_probs(pr, -2.5)[0] == pytest.approx(0.53)
+    assert main._spread_probs(pr, 2.5)[0] == pytest.approx(0.46)
+    assert main._spread_probs({}, 2.5) is None

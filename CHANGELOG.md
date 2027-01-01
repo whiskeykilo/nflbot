@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+- De‑vig: use the lowest fair probability across the multiplicative, power and Shin methods. This removes false underdog moneyline edges.
+- Moneyline EV threshold rises with long odds (`ML_PROB_MARGIN`).
+- Ignore stale Hard Rock and Pinnacle quotes (`MAX_QUOTE_AGE_MIN`).
+- Fetch Hard Rock and Pinnacle in one API call: 2 credits per poll, down from 4. Each call logs its credit cost.
+- Change detection now includes Pinnacle prices, so a poll is not skipped when only Pinnacle moved.
+- Hard Rock parser no longer falls back to another bookmaker when Hard Rock is absent.
+- Track closing line value (CLV) for every signal; grade results from the scores API; post a Discord recap; add `python -m app.report`.
+- SQLite ledger gains CLV and result columns (existing ledgers migrate on open); `DB_PATH` is configurable.
+
 ## v0.1.1 — 2026-06-18
 
 - Pre-season maintenance: bump `requests` to 2.34.2 (security fixes), refresh GitHub Actions, add Dependabot config, and run `pip-audit` in CI.
