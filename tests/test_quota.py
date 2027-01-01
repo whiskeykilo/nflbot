@@ -9,8 +9,7 @@ import requests
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from app.core.errors import OddsApiQuotaError
-from app.adapters.hardrock_odds import fetch_hr_nfl_moneylines
-from app.adapters.reference_probs import reference_probs_for
+from app.adapters.odds_api import fetch_odds_events, fetch_scores
 
 
 class FixedDatetimeFactory:
@@ -64,32 +63,32 @@ class DummySession:
         return False
 
 
-def test_hardrock_quota_raises():
+def test_odds_quota_raises():
     with patch(
-        "app.adapters.hardrock_odds._build_retry_session",
+        "app.adapters.odds_api._build_retry_session",
         return_value=DummySession(Resp(402)),
     ):
         with pytest.raises(OddsApiQuotaError):
-            fetch_hr_nfl_moneylines(days_from=1)
+            fetch_odds_events()
 
 
-def test_hardrock_unauthorized_quota_raises():
+def test_odds_unauthorized_quota_raises():
     payload = {"success": False, "message": "Monthly plan quota reached"}
     with patch(
-        "app.adapters.hardrock_odds._build_retry_session",
+        "app.adapters.odds_api._build_retry_session",
         return_value=DummySession(Resp(401, data=payload)),
     ):
         with pytest.raises(OddsApiQuotaError):
-            fetch_hr_nfl_moneylines(days_from=1)
+            fetch_odds_events()
 
 
-def test_reference_quota_raises():
+def test_scores_quota_raises():
     with patch(
-        "app.adapters.reference_probs._build_retry_session",
+        "app.adapters.odds_api._build_retry_session",
         return_value=DummySession(Resp(429)),
     ):
         with pytest.raises(OddsApiQuotaError):
-            reference_probs_for([{"game_id": "G1"}])
+            fetch_scores()
 
 
 def test_run_once_quota_notified_once_per_month(monkeypatch):
@@ -98,7 +97,7 @@ def test_run_once_quota_notified_once_per_month(monkeypatch):
     monkeypatch.setattr(main, "datetime", fixed_dt)
 
     with (
-        patch.object(main, "fetch_hr_nfl_moneylines", side_effect=main.OddsApiQuotaError("quota")) as fetch_mock,
+        patch.object(main, "fetch_odds_events", side_effect=main.OddsApiQuotaError("quota")) as fetch_mock,
         patch.object(main, "push") as push_mock,
     ):
         main.run_once()
@@ -116,7 +115,7 @@ def test_run_once_quota_resets_on_new_month(monkeypatch):
     feb_dt = FixedDatetimeFactory(2024, 2, 1).cls
 
     with (
-        patch.object(main, "fetch_hr_nfl_moneylines", side_effect=main.OddsApiQuotaError("quota")) as fetch_mock,
+        patch.object(main, "fetch_odds_events", side_effect=main.OddsApiQuotaError("quota")) as fetch_mock,
         patch.object(main, "push") as push_mock,
     ):
         monkeypatch.setattr(main, "datetime", jan_dt)

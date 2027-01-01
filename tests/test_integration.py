@@ -31,7 +31,8 @@ def test_integration_run_once_pushes_and_persists(monkeypatch, tmp_path):
         }
     ]
 
-    monkeypatch.setattr(app_main, "fetch_hr_nfl_moneylines", lambda days_from=7: games)
+    monkeypatch.setattr(app_main, "fetch_odds_events", lambda: [])
+    monkeypatch.setattr(app_main, "parse_hr_games", lambda events, **kw: games)
 
     # Mock Pinnacle favorite ladder with fair p_fav_cover at -2.5
     ref = {
@@ -41,7 +42,7 @@ def test_integration_run_once_pushes_and_persists(monkeypatch, tmp_path):
             "prices": {"home": {-2.5: -110}, "away": {2.5: -110}},
         }
     }
-    monkeypatch.setattr(app_main, "reference_probs_for", lambda gs: ref)
+    monkeypatch.setattr(app_main, "reference_probs_from_events", lambda events, gs, **kw: ref)
 
     pushed = {}
 
@@ -92,7 +93,8 @@ def test_integration_run_once_moneyline(monkeypatch, tmp_path):
             "ml_away": 105,
         }
     ]
-    monkeypatch.setattr(app_main, "fetch_hr_nfl_moneylines", lambda days_from=7: games)
+    monkeypatch.setattr(app_main, "fetch_odds_events", lambda: [])
+    monkeypatch.setattr(app_main, "parse_hr_games", lambda events, **kw: games)
     ref = {
         "G2": {
             "fav_ladder": { -3.0: 0.5 },
@@ -101,7 +103,7 @@ def test_integration_run_once_moneyline(monkeypatch, tmp_path):
             "ml": {"home": 0.55, "away": 0.45},
         }
     }
-    monkeypatch.setattr(app_main, "reference_probs_for", lambda gs: ref)
+    monkeypatch.setattr(app_main, "reference_probs_from_events", lambda events, gs, **kw: ref)
     pushed = {}
     monkeypatch.setattr(app_main, "push", lambda title, lines: pushed.update(title=title, lines=lines))
     monkeypatch.setattr(app_main, "BANKROLL", 100.0)
@@ -135,9 +137,10 @@ def test_integration_positive_odds_format(monkeypatch, tmp_path):
             "ml_away": 120,
         }
     ]
-    monkeypatch.setattr(app_main, "fetch_hr_nfl_moneylines", lambda days_from=7: games)
+    monkeypatch.setattr(app_main, "fetch_odds_events", lambda: [])
+    monkeypatch.setattr(app_main, "parse_hr_games", lambda events, **kw: games)
     ref = {"G3": {"fav_ladder": {}, "ml": {"home": 0.45, "away": 0.55}}}
-    monkeypatch.setattr(app_main, "reference_probs_for", lambda gs: ref)
+    monkeypatch.setattr(app_main, "reference_probs_from_events", lambda events, gs, **kw: ref)
     pushed = {}
     monkeypatch.setattr(app_main, "push", lambda title, lines: pushed.update(title=title, lines=lines))
     monkeypatch.setattr(app_main, "BANKROLL", 100.0)
@@ -148,3 +151,80 @@ def test_integration_positive_odds_format(monkeypatch, tmp_path):
     monkeypatch.setattr(app_main, "MAX_INTERP_GAP", 2.0)
     app_main.run_once()
     assert pushed.get("lines") and "+120" in pushed["lines"][0]
+
+
+def _ml_game(ml_home, ml_away):
+    return {
+        "game_id": "G4", "home": "HOM", "away": "AWY", "start_utc": "2099-09-07T17:00:00Z",
+        "market": "ML", "odds_home": None, "odds_away": None, "line_home": None, "line_away": None,
+        "ml_home": ml_home, "ml_away": ml_away,
+    }
+
+
+def _setup(monkeypatch, games, ref):
+    pushed = []
+    monkeypatch.setattr(app_main, "fetch_odds_events", lambda: [])
+    monkeypatch.setattr(app_main, "parse_hr_games", lambda events, **kw: games)
+    monkeypatch.setattr(app_main, "reference_probs_from_events", lambda events, gs, **kw: ref)
+    monkeypatch.setattr(app_main, "push", lambda title, lines: pushed.append((title, lines)))
+    monkeypatch.setattr(app_main, "BANKROLL", 100.0)
+    monkeypatch.setattr(app_main, "KELLY_FRAC", 0.5)
+    monkeypatch.setattr(app_main, "MAX_UNIT", 0.02)
+    return pushed
+
+
+def test_integration_longshot_needs_larger_edge(monkeypatch, tmp_path):
+    """+400 with a 4% edge fails: the longshot threshold is 1% x 5.0 = 5%."""
+    store.DB_PATH = str(tmp_path / "longshot.sqlite")
+    ref = {"G4": {"fav_ladder": {}, "ml": {"home": 0.79, "away": 0.208, "prices": {"home": -420, "away": 370}}}}
+    pushed = _setup(monkeypatch, [_ml_game(-500, 400)], ref)
+    monkeypatch.setattr(app_main, "BANKROLL", 1000.0)
+    app_main.run_once()
+    assert not any("AWY ML" in str(lines) for _, lines in pushed)
+
+    # The same edge at a 6% level passes.
+    ref["G4"]["ml"]["away"] = 0.212
+    pushed.clear()
+    app_main.run_once()
+    assert any("AWY ML" in str(lines) for _, lines in pushed)
+
+
+def test_integration_clv_and_grading(monkeypatch, tmp_path):
+    """A later poll records the closing line; scores grade the signal."""
+    store.DB_PATH = str(tmp_path / "clv.sqlite")
+    ref = {"G4": {"fav_ladder": {}, "ml": {"home": 0.45, "away": 0.50, "prices": {"home": 118, "away": -125}}}}
+    pushed = _setup(monkeypatch, [_ml_game(-115, 110)], ref)
+
+    app_main.run_once()  # alert: AWY ML +110, fair 50% -> +5% EV
+    with sqlite3.connect(store.DB_PATH) as conn:
+        row = conn.execute("SELECT pick, side, ref_odds, clv, close_ts FROM signals").fetchone()
+    assert row == ("AWY ML", "away", -125, None, None)  # no close from the alert's own poll
+
+    ref["G4"]["ml"].update(away=0.52, prices={"home": 125, "away": -135})
+    app_main.run_once()  # later poll: Pinnacle moved toward the pick
+    with sqlite3.connect(store.DB_PATH) as conn:
+        close_p, close_ref, clv = conn.execute("SELECT close_p, close_ref_odds, clv FROM signals").fetchone()
+    assert close_p == pytest.approx(0.52) and close_ref == -135
+    assert clv == pytest.approx(0.52 * 2.1 - 1)  # +9.2% against the close
+
+    # Kickoff passes; the game ends AWY 24, HOM 20.
+    with sqlite3.connect(store.DB_PATH) as conn:
+        conn.execute("UPDATE signals SET start_utc = ?", (app_main._utc_iso(
+            app_main.datetime.now(app_main.timezone.utc) - app_main.timedelta(hours=6)),))
+    scores = [{
+        "id": "G4", "completed": True, "home_team": "HOM", "away_team": "AWY",
+        "scores": [{"name": "HOM", "score": "20"}, {"name": "AWY", "score": "24"}],
+    }]
+    calls = []
+    monkeypatch.setattr(app_main, "fetch_scores", lambda days_from=3: calls.append(days_from) or scores)
+    pushed.clear()
+    app_main.grade_results()
+    with sqlite3.connect(store.DB_PATH) as conn:
+        result, pnl, status, stake = conn.execute("SELECT result, pnl, status, stake FROM signals").fetchone()
+    assert (result, status) == ("W", "WON") and pnl == pytest.approx(stake * 1.1, abs=0.01)
+    assert pushed and pushed[0][0].endswith("Results") and "1-0-0" in pushed[0][1][0]
+    assert any("CLV: +9.20%" in line for line in pushed[0][1])
+
+    # Nothing left to grade: no second scores call.
+    app_main.grade_results()
+    assert calls == [3]
